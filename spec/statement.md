@@ -119,9 +119,14 @@ file's bytes, so that
 ots verify rating-<rating_id>.signed.json.ots
 ```
 
-checks it. Stamping the signed file rather than the bare statement also proves when the
-signature existed, which keeps signatures made before a key compromise usable
-(see [keys.md](keys.md)).
+checks it, asking a Bitcoin node on the reader's computer. Without one,
+`ots --no-bitcoin verify rating-<rating_id>.signed.json.ots` prints the block number and
+the merkle root that block must have, to compare on any block explorer; the checker does
+the same and reports the timestamp as not checked.
+
+Stamping the signed file rather than the bare statement also proves when the signature
+existed, which keeps signatures made before a key compromise usable (see
+[keys.md](keys.md)).
 
 ## Successive issues
 

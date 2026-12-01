@@ -60,5 +60,10 @@ ots verify log/heads/000003.json.ots
 python checker/check_rating.py log log/entries.jsonl --head log/heads/000003.json
 ```
 
+`ots verify` asks a Bitcoin node on the reader's computer. Without one,
+`ots --no-bitcoin verify log/heads/000003.json.ots` prints the block number and the
+merkle root that block must have, to compare on any block explorer; the checker does the
+same and reports the head's timestamp as not checked.
+
 Heads are never edited either; a proof upgraded from pending to confirmed by
 `ots upgrade` replaces only its `.ots` file.
