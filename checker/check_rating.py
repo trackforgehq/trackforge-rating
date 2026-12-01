@@ -21,8 +21,9 @@ Usage::
 
 Exit codes: 0 genuine, current and fully checked; 1 a check failed;
 3 nothing failed but something could not be checked (no log given, ``ots``
-not installed, timestamp still pending, a key revoked for compromise, no
-nonce or no statement given to ``status``); 4 genuine but replaced or withdrawn.
+not installed or no Bitcoin node, timestamp still pending, a key revoked for
+compromise, no nonce or no statement given to ``status``); 4 genuine but
+replaced or withdrawn.
 
 ``status`` checks a saved signed answer from the live check (the
 ``attestation`` member of its response): see ``../spec/status.md``.
@@ -537,21 +538,20 @@ def ots_stamped_digest(proof: bytes) -> str:
     return proof[len(header) : len(header) + 32].hex()
 
 
-def ots_verify(proof_path: Path, target: Path) -> tuple[str, str]:
-    """Run ``ots verify``; returns (confirmed | pending | failed | not checked, detail).
+# Lines the ots client prints (opentimestamps-client 0.8.0, checked 1 Dec 2026).
+OTS_NO_NODE = ("Could not connect to Bitcoin node", "Could not connect to local Bitcoin node")
+OTS_NOT_SYNCED = re.compile(r"Bitcoin block height \d+ not found; \d+ is highest known block")
+OTS_PENDING = re.compile(r"Calendar \S+: Pending confirmation in Bitcoin blockchain")
+OTS_MANUAL = re.compile(
+    r"To verify manually, check that Bitcoin block (\d+) has merkleroot ([0-9a-f]{64})"
+)
 
-    The ``ots`` client (``pip install opentimestamps-client``) checks the proof
-    against Bitcoin block headers and needs a Bitcoin node or its own fallback
-    to reach them. A proof made in the last few hours is pending until
-    ``ots upgrade`` completes it.
-    """
-    ots = shutil.which("ots")
-    if ots is None:
-        return "not checked", "the ots client is not installed (pip install opentimestamps-client)"
+
+def _run_ots(ots: str, argv: list[str]) -> tuple[int, list[str]] | None:
+    """Run the ots client; returns (exit code, non-empty output lines), or None on timeout."""
     try:
         run = subprocess.run(  # noqa: S603 - fixed argument list, no shell
-            # Absolute paths, so no file name can be read as an option.
-            [ots, "verify", "-f", str(target.resolve()), str(proof_path.resolve())],
+            [ots, *argv],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -559,16 +559,51 @@ def ots_verify(proof_path: Path, target: Path) -> tuple[str, str]:
             timeout=300,
         )
     except subprocess.TimeoutExpired:
-        return "not checked", "ots verify did not answer within 300 seconds"
+        return None
     lines = [line.strip() for line in (run.stdout + "\n" + run.stderr).splitlines()]
-    lines = [line for line in lines if line]
+    return run.returncode, [line for line in lines if line]
+
+
+def ots_verify(proof_path: Path, target: Path) -> tuple[str, str]:
+    """Run ``ots verify``; returns (confirmed | pending | failed | not checked, detail).
+
+    The ``ots`` client (``pip install opentimestamps-client``) checks the proof
+    against Bitcoin block headers from a running Bitcoin node. Without one, the
+    proof is not checked and the detail names the block and merkle root to look
+    up instead. A proof made in the last few hours is pending until
+    ``ots upgrade`` completes it.
+    """
+    ots = shutil.which("ots")
+    if ots is None:
+        return "not checked", "the ots client is not installed (pip install opentimestamps-client)"
+    # Absolute paths, so no file name can be read as an option.
+    files = ["-f", str(target.resolve()), str(proof_path.resolve())]
+    result = _run_ots(ots, ["verify", *files])
+    if result is None:
+        return "not checked", "ots verify did not answer within 300 seconds"
+    code, lines = result
     last = lines[-1] if lines else ""
-    # Match the client's own lines, never a word inside a file name it echoes.
-    if run.returncode == 0 and any(line.startswith("Success! Bitcoin block") for line in lines):
+    # Match the client's own lines in full, never a word inside a file name it echoes.
+    if code == 0 and any(line.startswith("Success! Bitcoin block") for line in lines):
         return "confirmed", last
-    if any(line.startswith("Pending") for line in lines):
+    refuted = [line for line in lines if line.startswith("Bitcoin verification failed")]
+    if refuted:
+        return "failed", refuted[0]
+    if any(line.startswith(OTS_NO_NODE) or OTS_NOT_SYNCED.fullmatch(line) for line in lines):
+        offline = _run_ots(ots, ["--no-bitcoin", "verify", *files])
+        found = [m.groups() for m in map(OTS_MANUAL.fullmatch, offline[1] if offline else []) if m]
+        blocks = " or ".join(
+            f"block {h} has merkle root {root}" for h, root in dict.fromkeys(found)
+        )
+        if blocks:
+            return (
+                "not checked",
+                f"no Bitcoin node to ask; check on a block explorer that Bitcoin {blocks}",
+            )
+        return "not checked", f"no Bitcoin node to ask: {last}"
+    if any(OTS_PENDING.fullmatch(line) for line in lines):
         return "pending", last
-    return "failed", last or f"ots exited {run.returncode}"
+    return "failed", last or f"ots exited {code}"
 
 
 # ---------------------------------------------------------------------------
