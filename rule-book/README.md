@@ -23,17 +23,21 @@ the method statement and timestamped on Bitcoin through OpenTimestamps, in block
 
 ## Earlier versions
 
+<!-- rule-book-history:start -->
+
 `v2.7.json` (published 11 November 2026) stays here in full, byte for byte; its hash is
 `6df38bb202caf34463fbfd11ffe82156f8a55375ae1b78f3844b64a19c1420cf`, timestamped on Bitcoin in block 975,469. Check it the same way as above,
-with `v2.7.json` in place of `v2.8.json`.
+with `v2.7.json` as the file name.
 
 `v2.6.json` (published 6 November 2026) stays here in full, byte for byte; its hash is
 `306515c149029dc3c762238519d8e288a42171021cd604bd38b994976547144f`, timestamped on Bitcoin in block 974,874. The first rating issued was reached
-under it. Check it the same way as above, with `v2.6.json` in place of `v2.8.json`.
+under it. Check it the same way as above, with `v2.6.json` as the file name.
 
 v2.4 (`7729c243…`) and v2.5 (`b4b34ddf…`) are published by hash only: their files carry
 internal references, and no rating was issued under them. Their hashes and Bitcoin
 blocks are in the method statement.
+
+<!-- rule-book-history:end -->
 
 ## What is not here
 

@@ -47,14 +47,26 @@ Who signs:
   before `date`; from `date` the new key signs.
 - `compromise`: the new key (the old key's signature is optional, since it can no longer
   be trusted). A statement signed by the old key and dated on or after `date` is
-  refused. One dated earlier is accepted with a warning: rely on it only if its
-  OpenTimestamps proof confirms the signed statement existed before `date`.
+  refused. One dated earlier cannot be fully checked (exit 3), because whoever holds the
+  old key can write any `issue_date`: rely on it only if its OpenTimestamps proof is
+  confirmed in a Bitcoin block dated before `date`.
 - A rotation with `new_key: null` (revocation with no successor) is signed by the old key.
 
 The first key is trusted because it is published here, on the check page and on every
-Rating Report. Each later key is trusted through the rotation record signed by its
-predecessor. Rotation records are timestamped with OpenTimestamps like the log heads
-(`<file>.ots` beside each).
+Rating Report. Each later key is trusted only through the rotation record that names it
+as `new_key`, and signs from that record's `date` (or its own `valid_from`, if later).
+So exactly one key file in `keys/` is not named as a `new_key` by a rotation record: the
+first key. A checker refuses a `keys/` directory in which any other key file is not
+introduced by a rotation, in which a rotation's `old_key` is not yet trusted at that
+point in the sequence, in which a key is introduced twice, or in which a key leaves
+service twice by `scheduled` rotation or is revoked twice. A key retired by a
+`scheduled` rotation may later be revoked by a `compromise` rotation. Rotation records
+are timestamped with OpenTimestamps like the log heads (`<file>.ots` beside each).
+
+A `compromise` rotation needs only the new key's signature, so its authority comes from
+being published in this repository, not from the old key. Compare the first key's
+fingerprint with the one printed on your Rating Report, and read any compromise record
+against the repository's own history.
 
 A separate, online **status key** signs the live check's status answers. It is endorsed
 by a key published here but is never itself a signing key in this directory: see

@@ -44,6 +44,12 @@ Because these documents hold only printable-ASCII strings, integers and null, th
 bytes also match RFC 8785 (JSON Canonicalization Scheme), so other languages can
 reproduce them.
 
+A checker refuses any document in which a member name appears twice in one object, any
+integer outside -(2^53-1) to 2^53-1, or any text field with a trailing line break or
+other character its pattern does not allow. Base64 values (keys and signatures) are
+standard padded base64 in their one canonical spelling: the unused bits before the
+padding are zero, so each value has exactly one written form.
+
 The **statement hash** is the SHA-256 of the statement's canonical bytes, in lowercase
 hex. It is the statement's identity: the log records it, the next statement names it in
 `previous_statement_sha256`, and the check page looks it up.

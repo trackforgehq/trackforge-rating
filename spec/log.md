@@ -10,7 +10,8 @@ Schemas: [`log-entry.schema.json`](log-entry.schema.json),
 ## The file
 
 `log/entries.jsonl`: one entry per line, each line the entry's canonical JSON (see
-[statement.md](statement.md#canonical-form-and-hash)) followed by a newline.
+[statement.md](statement.md#canonical-form-and-hash)) followed by a newline, the last
+line too. The log holds at least one line; an empty file is not a log.
 
 | Field | Type | Meaning |
 |---|---|---|

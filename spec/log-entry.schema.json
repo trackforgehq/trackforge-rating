@@ -14,6 +14,14 @@
     "replaces_statement_sha256": {"$ref": "#/$defs/sha256"},
     "prev_entry_sha256": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sha256"}]}
   },
+  "allOf": [
+    {
+      "description": "prev_entry_sha256 is null on line 1 and a SHA-256 on every later line.",
+      "if": {"required": ["seq"], "properties": {"seq": {"const": 1}}},
+      "then": {"properties": {"prev_entry_sha256": {"type": "null"}}},
+      "else": {"properties": {"prev_entry_sha256": {"$ref": "#/$defs/sha256"}}}
+    }
+  ],
   "if": {"properties": {"kind": {"const": "replace"}}},
   "then": {
     "required": ["replaces_statement_sha256"],

@@ -74,7 +74,7 @@ these fields:
 | `format` | `"trackforge-status-attestation/1"` |
 | `statement_sha256` | hash of the rating statement the answer is about |
 | `status` | `current`, `replaced`, `past_review_date` or `withdrawn` |
-| `replaced_by` | `null`, or `{"issue_number", "issue_date"}` of the replacement |
+| `replaced_by` | `{"issue_number", "issue_date"}` of the replacement when `status` is `replaced` and the replacement is known; otherwise `null` |
 | `checked_at` | server time in UTC, `YYYY-MM-DDTHH:MM:SSZ` |
 | `nonce` | the caller's nonce, returned unchanged |
 | `status_key` | fingerprint of the status key that signed |
@@ -96,7 +96,7 @@ Save the `attestation` member of the response and run
 
 ```
 python checker/check_rating.py status attestation.json --keys keys --nonce <your nonce> \
-    [--max-age SECONDS] [--statement rating-<id>.signed.json] [--status-keys status-keys]
+    --statement rating-<id>.signed.json [--max-age SECONDS] [--status-keys status-keys]
 ```
 
 The checker confirms that:
@@ -109,6 +109,12 @@ The checker confirms that:
 5. the answer is no older than `--max-age` seconds (with `--max-age`);
 6. `statement_sha256` is the hash of the statement in your file (with `--statement`).
 
+Without `--statement` the checker cannot tell which rating the answer is about: anyone
+holding a current rating can get an answer for it with your nonce. So the statement is
+part of a full check. The saved file may be laid out in any JSON form (the signature is
+over the canonical bytes of `attestation`), but a member name may not appear twice. An
+answer whose `checked_at` is more than 60 seconds in the future is refused.
+
 Exit status: 0 every check passed and the status is `current` or `past_review_date`; 1 a
-check failed; 3 nothing failed but something could not be checked (no `--nonce` given);
-4 genuine, but the status is `replaced` or `withdrawn`.
+check failed; 3 nothing failed but something could not be checked (no `--nonce` or no
+`--statement` given); 4 genuine, but the status is `replaced` or `withdrawn`.

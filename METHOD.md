@@ -229,7 +229,7 @@ The composite at which each letter starts is a starting value of rule book v2.8,
 
 ## The rule book
 
-The rule book is versioned. Each change takes a new version; a published version never changes. Its hash is timestamped on Bitcoin before the first rating under it, and every rating names the version and hash it was reached under. From v2.6 the rule book's full text is published, byte for byte as it is used: [v2.8.json](rule-book/v2.8.json) is the version in force, and [v2.7.json](rule-book/v2.7.json) and [v2.6.json](rule-book/v2.6.json) remain. Every number in it that moves a rating is set out on [the rule book: every number](https://trackforge.studio/docs/certification/rating/rule-book). The rule book is public. The scoring code, the reference model and the readers that obtain the evidence are not; a relying party can have a rating recomputed under a separate agreement.
+The rule book is versioned. Each change takes a new version; a published version never changes. Its hash is timestamped on Bitcoin before the first rating under it, and every rating names the version and hash it was reached under. From v2.6 the rule book's full text is published, byte for byte as it is used: [v2.8.json](rule-book/v2.8.json) is the version in force, and the earlier versions published in full remain, listed below. Every number in it that moves a rating is set out on [the rule book: every number](https://trackforge.studio/docs/certification/rating/rule-book). The rule book is public. The scoring code, the reference model and the readers that obtain the evidence are not; a relying party can have a rating recomputed under a separate agreement.
 
 The current version:
 

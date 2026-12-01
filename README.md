@@ -35,7 +35,7 @@ check a rating document is genuine, unaltered and still current.
 | Path | What |
 |---|---|
 | [`METHOD.md`](METHOD.md) | the method statement in prose |
-| [`rule-book/`](rule-book/) | the rule book in force (v2.8), byte for byte, with v2.7 and v2.6 beside it |
+| [`rule-book/`](rule-book/) | the rule book in force (v2.8), byte for byte, with the earlier full versions beside it |
 | [`keys/`](keys/) | TrackForge's Ed25519 public signing key(s) and any rotation records |
 | [`log/`](log/) | the hash-only log of issues, replacements and withdrawals, and its timestamped heads |
 | [`spec/`](spec/) | the formats: [statement](spec/statement.md), [log](spec/log.md), [keys](spec/keys.md), [signed status answers](spec/status.md), with JSON Schemas |
@@ -55,10 +55,10 @@ The same text is published at
 
 Public: the method statement, the rule book, the public keys, the log and the checker.
 From v2.6 the rule book is published in full, byte for byte as it is used, in
-[`rule-book/`](rule-book/), v2.8 in force and v2.7 and v2.6 beside it; a version's hash is
+[`rule-book/`](rule-book/), v2.8 in force and the earlier full versions beside it; a version's hash is
 timestamped on Bitcoin before the first rating under it,
-and the rule book's README says how to check the file against that hash. The earlier
-versions, v2.4 and v2.5, are published by hash only.
+and the rule book's README says how to check the file against that hash. The two
+versions before v2.6 are published by hash only.
 
 Not public: the scoring code, the reference model and the readers that obtain the
 evidence. A relying party can have a rating recomputed under a separate agreement. A
@@ -77,7 +77,9 @@ python checker/check_rating.py statement rating-<id>.signed.json --keys keys --l
 
 The checker confirms, and does nothing else:
 
-1. the signature is by a published TrackForge key that was in service on the issue date;
+1. the signature is by a published TrackForge key that was in service on the issue date
+   (the first key, or one brought in by a rotation record: see
+   [`spec/keys.md`](spec/keys.md));
 2. the statement's hash is in the log, the log's chain is intact, and whether the
    statement is current, replaced or withdrawn;
 3. the timestamp proof is for this exact file and, with the OpenTimestamps client
@@ -98,11 +100,13 @@ signed by the status key published in [`status-keys/`](status-keys/). The format
 and how to check a saved answer are in [`spec/status.md`](spec/status.md):
 
 ```
-python checker/check_rating.py status attestation.json --keys keys --nonce <your nonce>
+python checker/check_rating.py status attestation.json --keys keys --nonce <your nonce> \
+    --statement rating-<id>.signed.json
 ```
 
 Exit status: 0 every check passed; 1 a check failed; 3 nothing failed but something
-could not be checked; 4 genuine but replaced or withdrawn.
+could not be checked (no `--nonce` or no `--statement`); 4 genuine but replaced or
+withdrawn.
 
 To check the log on its own:
 

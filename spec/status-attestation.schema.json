@@ -32,12 +32,14 @@
         "checked_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
         "nonce": {"type": "string", "pattern": "^[A-Za-z0-9_-]{16,128}$"},
         "status_key": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-      }
+      },
+      "if": {"not": {"properties": {"status": {"const": "replaced"}}}},
+      "then": {"properties": {"replaced_by": {"type": "null"}}}
     },
     "signature": {
       "description": "Ed25519 signature, 64 bytes, standard padded base64 (88 characters).",
       "type": "string",
-      "pattern": "^[A-Za-z0-9+/]{86}==$"
+      "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$"
     }
   }
 }

@@ -17,12 +17,12 @@ Usage::
     python check_rating.py statement SIGNED.json --keys keys/ --log log/entries.jsonl
     python check_rating.py log log/entries.jsonl --head log/heads/000003.json
     python check_rating.py status ATTESTATION.json --keys keys/ --nonce YOUR_NONCE \
-        [--max-age SECONDS] [--statement SIGNED.json] [--status-keys status-keys/]
+        --statement SIGNED.json [--max-age SECONDS] [--status-keys status-keys/]
 
 Exit codes: 0 genuine, current and fully checked; 1 a check failed;
 3 nothing failed but something could not be checked (no log given, ``ots``
-not installed, timestamp still pending, no nonce given to ``status``);
-4 genuine but replaced or withdrawn.
+not installed, timestamp still pending, a key revoked for compromise, no
+nonce or no statement given to ``status``); 4 genuine but replaced or withdrawn.
 
 ``status`` checks a saved signed answer from the live check (the
 ``attestation`` member of its response): see ``../spec/status.md``.
@@ -123,14 +123,40 @@ def key_fingerprint(raw_public_key: bytes) -> str:
     return sha256_hex(raw_public_key)
 
 
-def load_canonical(data: bytes, what: str) -> dict[str, Any]:
-    """Parse a document and insist it is stored in canonical form."""
+MAX_INT = 2**53 - 1  # the largest integer every JSON reader holds exactly
+
+
+def _int(text: str) -> int:
+    if len(text.lstrip("-")) > 16 or abs(int(text)) > MAX_INT:
+        raise FormatError(f"number {text[:20]} is outside -(2^53-1) to 2^53-1")
+    return int(text)
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    doc = dict(pairs)
+    if len(doc) != len(pairs):
+        raise FormatError("a member name appears twice in one object")
+    return doc
+
+
+def parse_json(data: bytes, what: str) -> dict[str, Any]:
+    """Parse one JSON object: UTF-8, no repeated member names, no number beyond
+    2^53-1, nesting shallow enough to read (a deeper file is refused, not a crash)."""
     try:
-        value = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise FormatError(f"{what}: not valid JSON ({exc})") from exc
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_int=_int)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        detail = "nested too deeply" if isinstance(exc, RecursionError) else exc
+        raise FormatError(f"{what}: not valid JSON ({detail})") from exc
+    except FormatError as exc:
+        raise FormatError(f"{what}: {exc}") from exc
     if not isinstance(value, dict):
         raise FormatError(f"{what}: not a JSON object")
+    return value
+
+
+def load_canonical(data: bytes, what: str) -> dict[str, Any]:
+    """Parse a document and insist it is stored in canonical form."""
+    value = parse_json(data, what)
     canonical = canonical_bytes(value)
     if data not in (canonical, canonical + b"\n"):
         raise FormatError(f"{what}: not stored in canonical JSON form")
@@ -143,7 +169,7 @@ def load_canonical(data: bytes, what: str) -> dict[str, Any]:
 
 
 def _date(value: Any, name: str) -> dt.date:
-    if not isinstance(value, str) or not DATE.match(value):
+    if not isinstance(value, str) or not DATE.fullmatch(value):
         raise FormatError(f"{name} must be a YYYY-MM-DD date")
     try:
         return dt.date.fromisoformat(value)
@@ -154,7 +180,7 @@ def _date(value: Any, name: str) -> dt.date:
 def _hex64(value: Any, name: str, *, nullable: bool = False) -> None:
     if value is None and nullable:
         return
-    if not isinstance(value, str) or not HEX64.match(value):
+    if not isinstance(value, str) or not HEX64.fullmatch(value):
         raise FormatError(f"{name} must be 64 lowercase hex characters")
 
 
@@ -174,7 +200,7 @@ def _ascii_strings(value: Any, what: str) -> None:
         for item in value:
             _ascii_strings(item, what)
     elif isinstance(value, str):
-        if not PRINTABLE_ASCII.match(value):
+        if not PRINTABLE_ASCII.fullmatch(value):
             raise FormatError(f"{what}: strings must be printable ASCII")
     elif isinstance(value, float):
         raise FormatError(f"{what}: numbers must be integers")
@@ -209,9 +235,9 @@ def validate_statement(st: Any) -> dict[str, Any]:
     _ascii_strings(st, "statement")
     if st["format"] != STATEMENT_FORMAT:
         raise FormatError(f"statement: format must be {STATEMENT_FORMAT!r}")
-    if not isinstance(st["rating_id"], str) or not UUID.match(st["rating_id"]):
+    if not isinstance(st["rating_id"], str) or not UUID.fullmatch(st["rating_id"]):
         raise FormatError("rating_id must be a lowercase UUID")
-    if not isinstance(st["catalogue_ref"], str) or not CATALOGUE_REF.match(st["catalogue_ref"]):
+    if not isinstance(st["catalogue_ref"], str) or not CATALOGUE_REF.fullmatch(st["catalogue_ref"]):
         raise FormatError("catalogue_ref must be an opaque lowercase identifier")
     issue_number = _positive_int(st["issue_number"], "issue_number")
     issued = _date(st["issue_date"], "issue_date")
@@ -225,7 +251,7 @@ def validate_statement(st: Any) -> dict[str, Any]:
     if not isinstance(rule_book, dict):
         raise FormatError("rule_book must be an object")
     _exact_keys(rule_book, {"version", "sha256"}, "rule_book")
-    if not isinstance(rule_book["version"], str) or not RULE_BOOK_VERSION.match(
+    if not isinstance(rule_book["version"], str) or not RULE_BOOK_VERSION.fullmatch(
         rule_book["version"]
     ):
         raise FormatError("rule_book.version must look like v2.4")
@@ -292,14 +318,19 @@ class SigningKey:
     revoked_from: dt.date | None = None  # set by a compromise rotation
 
 
-def load_key(data: bytes, filename: str) -> SigningKey:
+KEY_FIELDS = {"format", "algorithm", "public_key", "fingerprint", "holder", "valid_from"}
+
+
+def _key_record(
+    data: bytes, filename: str, key_format: str, extra: set[str] = frozenset()
+) -> tuple[dict[str, Any], Ed25519PublicKey, dt.date]:
+    """The checks a signing key and a status key share: fields, format, the
+    fingerprint against the key and the file name, a named holder."""
     doc = load_canonical(data, filename)
-    _exact_keys(
-        doc, {"format", "algorithm", "public_key", "fingerprint", "holder", "valid_from"}, filename
-    )
+    _exact_keys(doc, KEY_FIELDS | extra, filename)
     _ascii_strings(doc, filename)
-    if doc["format"] != KEY_FORMAT or doc["algorithm"] != "ed25519":
-        raise FormatError(f"{filename}: not a {KEY_FORMAT} ed25519 key")
+    if doc["format"] != key_format or doc["algorithm"] != "ed25519":
+        raise FormatError(f"{filename}: not a {key_format} ed25519 key")
     raw = _b64(doc["public_key"], "public_key", 32)
     if key_fingerprint(raw) != doc["fingerprint"]:
         raise FormatError(f"{filename}: fingerprint does not match the public key")
@@ -307,12 +338,12 @@ def load_key(data: bytes, filename: str) -> SigningKey:
         raise FormatError(f"{filename}: key files are named <fingerprint>.json")
     if not isinstance(doc["holder"], str) or not doc["holder"]:
         raise FormatError(f"{filename}: holder must be named")
-    return SigningKey(
-        fingerprint=doc["fingerprint"],
-        public_key=Ed25519PublicKey.from_public_bytes(raw),
-        holder=doc["holder"],
-        valid_from=_date(doc["valid_from"], "valid_from"),
-    )
+    return doc, Ed25519PublicKey.from_public_bytes(raw), _date(doc["valid_from"], "valid_from")
+
+
+def load_key(data: bytes, filename: str) -> SigningKey:
+    doc, public_key, valid_from = _key_record(data, filename, KEY_FORMAT)
+    return SigningKey(doc["fingerprint"], public_key, doc["holder"], valid_from)
 
 
 def _verify(key: SigningKey, signature: bytes, message: bytes) -> bool:
@@ -324,50 +355,99 @@ def _verify(key: SigningKey, signature: bytes, message: bytes) -> bool:
 
 
 def load_keyring(keys_dir: Path) -> dict[str, SigningKey]:
-    """Read ``keys/<fingerprint>.json`` and apply ``keys/rotations/*.json`` in order."""
-    keys: dict[str, SigningKey] = {}
+    """The trusted signing keys: ``keys/<fingerprint>.json`` with
+    ``keys/rotations/*.json`` applied in order.
+
+    Exactly one published key is not introduced by a rotation record: the first
+    key, trusted because it is published. Every other key is trusted only
+    through the rotation that names it as ``new_key``, from that rotation's
+    date. A key file that no rotation introduces is refused (spec/keys.md).
+    """
+    published: dict[str, SigningKey] = {}
     for path in sorted(keys_dir.glob("*.json")):
         key = load_key(path.read_bytes(), path.name)
-        keys[key.fingerprint] = key
-    rotations = sorted((keys_dir / "rotations").glob("*.json"))
-    for expected_seq, path in enumerate(rotations, start=1):
-        doc = load_canonical(path.read_bytes(), path.name)
-        _exact_keys(
-            doc, {"format", "seq", "date", "old_key", "new_key", "reason", "signatures"}, path.name
+        published[key.fingerprint] = key
+    rotations = [
+        _rotation(path, seq)
+        for seq, path in enumerate(sorted((keys_dir / "rotations").glob("*.json")), start=1)
+    ]
+    introduced = {doc["new_key"] for doc, _ in rotations if doc["new_key"] is not None}
+    first = [fp for fp in published if fp not in introduced]
+    if len(first) != 1:
+        raise FormatError(
+            f"keys: {len(first)} published keys are not introduced by a rotation record; "
+            "exactly one (the first key) may be"
         )
-        if doc["format"] != ROTATION_FORMAT or doc["reason"] not in ROTATION_REASONS:
-            raise FormatError(f"{path.name}: not a valid {ROTATION_FORMAT} record")
-        if doc["seq"] != expected_seq or path.name != f"{expected_seq:06d}.json":
-            raise FormatError(f"{path.name}: rotations are numbered 000001.json upwards")
-        when = _date(doc["date"], "date")
-        _hex64(doc["old_key"], "old_key")
-        _hex64(doc["new_key"], "new_key", nullable=True)
-        if doc["old_key"] == doc["new_key"]:
-            raise FormatError(f"{path.name}: a key cannot succeed itself")
-        old = keys.get(doc["old_key"])
-        new = keys.get(doc["new_key"]) if doc["new_key"] is not None else None
-        if old is None or (doc["new_key"] is not None and new is None):
-            raise FormatError(f"{path.name}: names a key that is not published")
-        signatures = doc["signatures"]
-        if not isinstance(signatures, dict):
-            raise FormatError(f"{path.name}: signatures must be an object")
-        body = canonical_bytes({k: v for k, v in doc.items() if k != "signatures"})
-        # The new key always signs; the old key signs a scheduled rotation (and a
-        # revocation with no successor). A compromised old key's signature is optional.
-        allowed = {old.fingerprint} | ({new.fingerprint} if new else set())
-        required = {new.fingerprint} if new else set()
-        if doc["reason"] == "scheduled" or new is None:
-            required.add(old.fingerprint)
-        if not required <= signatures.keys() <= allowed:
-            raise FormatError(f"{path.name}: needs signatures from {sorted(required)}")
-        for fingerprint, sig in signatures.items():
-            if not _verify(keys[fingerprint], _b64(sig, "signature", 64), body):
-                raise FormatError(f"{path.name}: bad signature by {fingerprint[:16]}")
-        if doc["reason"] == "scheduled":
-            old.valid_until = when
-        else:
-            old.revoked_from = when
+    keys = {first[0]: published[first[0]]}
+    for doc, path in rotations:
+        _apply_rotation(doc, path.name, keys, published)
     return keys
+
+
+def _rotation(path: Path, expected_seq: int) -> tuple[dict[str, Any], Path]:
+    doc = load_canonical(path.read_bytes(), path.name)
+    _exact_keys(
+        doc, {"format", "seq", "date", "old_key", "new_key", "reason", "signatures"}, path.name
+    )
+    if doc["format"] != ROTATION_FORMAT or doc["reason"] not in ROTATION_REASONS:
+        raise FormatError(f"{path.name}: not a valid {ROTATION_FORMAT} record")
+    if _positive_int(doc["seq"], "seq") != expected_seq or path.name != f"{expected_seq:06d}.json":
+        raise FormatError(f"{path.name}: rotations are numbered 000001.json upwards")
+    _date(doc["date"], "date")
+    _hex64(doc["old_key"], "old_key")
+    _hex64(doc["new_key"], "new_key", nullable=True)
+    return doc, path
+
+
+def _apply_rotation(
+    doc: dict[str, Any],
+    name: str,
+    keys: dict[str, SigningKey],
+    published: dict[str, SigningKey],
+) -> None:
+    """Check one rotation against the keys trusted so far, then apply it."""
+    when = _date(doc["date"], "date")
+    if doc["old_key"] == doc["new_key"]:
+        raise FormatError(f"{name}: a key cannot succeed itself")
+    if doc["old_key"] not in published or (
+        doc["new_key"] is not None and doc["new_key"] not in published
+    ):
+        raise FormatError(f"{name}: names a key that is not published")
+    old = keys.get(doc["old_key"])
+    if old is None:
+        raise FormatError(f"{name}: old_key is not trusted at this point in the rotations")
+    if doc["new_key"] in keys:
+        raise FormatError(f"{name}: new_key was already introduced")
+    new = published[doc["new_key"]] if doc["new_key"] is not None else None
+    if doc["reason"] == "scheduled" and (old.valid_until or old.revoked_from):
+        raise FormatError(f"{name}: the old key has already left service")
+    if doc["reason"] == "compromise" and old.revoked_from:
+        raise FormatError(f"{name}: the old key is already revoked")
+    if when < old.valid_from:
+        raise FormatError(f"{name}: dated before the old key entered service")
+    signatures = doc["signatures"]
+    if not isinstance(signatures, dict):
+        raise FormatError(f"{name}: signatures must be an object")
+    body = canonical_bytes({k: v for k, v in doc.items() if k != "signatures"})
+    # The new key always signs; the old key signs a scheduled rotation (and a
+    # revocation with no successor). A compromised old key's signature is optional.
+    allowed = {old.fingerprint} | ({new.fingerprint} if new else set())
+    required = {new.fingerprint} if new else set()
+    if doc["reason"] == "scheduled" or new is None:
+        required.add(old.fingerprint)
+    if not required <= signatures.keys() <= allowed:
+        raise FormatError(f"{name}: needs signatures from {sorted(required)}")
+    for fingerprint, sig in signatures.items():
+        if not _verify(published[fingerprint], _b64(sig, "signature", 64), body):
+            raise FormatError(f"{name}: bad signature by {fingerprint[:16]}")
+    if doc["reason"] == "scheduled":
+        old.valid_until = when
+    else:
+        old.revoked_from = when
+    if new is not None:
+        # A key brought in by a rotation signs from the rotation's date, not before.
+        new.valid_from = max(new.valid_from, when)
+        keys[new.fingerprint] = new
 
 
 # ---------------------------------------------------------------------------
@@ -390,9 +470,11 @@ def read_log(data: bytes) -> LogState:
     state = LogState()
     previous_hash: str | None = None
     previous_date: dt.date | None = None
-    lines = data.split(b"\n")
-    if lines and lines[-1] == b"":
-        lines.pop()
+    if not data:
+        raise FormatError("the log is empty")
+    if not data.endswith(b"\n"):
+        raise FormatError("every log line ends with a newline, the last one too")
+    lines = data[:-1].split(b"\n")
     for number, line in enumerate(lines, start=1):
         entry = load_canonical(line, f"log line {number}")
         validate_entry(entry)
@@ -466,17 +548,25 @@ def ots_verify(proof_path: Path, target: Path) -> tuple[str, str]:
     ots = shutil.which("ots")
     if ots is None:
         return "not checked", "the ots client is not installed (pip install opentimestamps-client)"
-    run = subprocess.run(  # noqa: S603 - fixed argument list, no shell
-        [ots, "verify", "-f", str(target), str(proof_path)],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    output = (run.stdout + run.stderr).strip()
-    last = output.splitlines()[-1] if output else ""
-    if run.returncode == 0 and "Success!" in output:
+    try:
+        run = subprocess.run(  # noqa: S603 - fixed argument list, no shell
+            # Absolute paths, so no file name can be read as an option.
+            [ots, "verify", "-f", str(target.resolve()), str(proof_path.resolve())],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        return "not checked", "ots verify did not answer within 300 seconds"
+    lines = [line.strip() for line in (run.stdout + "\n" + run.stderr).splitlines()]
+    lines = [line for line in lines if line]
+    last = lines[-1] if lines else ""
+    # Match the client's own lines, never a word inside a file name it echoes.
+    if run.returncode == 0 and any(line.startswith("Success! Bitcoin block") for line in lines):
         return "confirmed", last
-    if "Pending" in output:
+    if any(line.startswith("Pending") for line in lines):
         return "pending", last
     return "failed", last or f"ots exited {run.returncode}"
 
@@ -529,6 +619,41 @@ def check_timestamp(report: Report, target: Path, proof_path: Path, label: str) 
         report.line("NOT CHECKED", f"{label}: Bitcoin confirmation {verdict}: {detail}")
 
 
+def _check_statement_signature(
+    report: Report, statement: dict[str, Any], signature: bytes, keys_dir: Path
+) -> bool:
+    """The signature and the key's service dates. False when the signature does
+    not verify (or the keys cannot be read), so nothing the statement claims is shown."""
+    try:
+        keys = load_keyring(keys_dir)
+    except FormatError as exc:
+        report.line("FAIL", f"keys: {exc}")
+        return False
+    key = keys.get(statement["signing_key"])
+    if key is None:
+        report.line("FAIL", "signature: signing key is not among the published keys")
+        return False
+    if not _verify(key, signature, canonical_bytes(statement)):
+        report.line("FAIL", f"signature: does not verify against key {key.fingerprint}")
+        return False
+    report.line("PASS", f"signature: valid, key {key.fingerprint} ({key.holder})")
+    issued = dt.date.fromisoformat(statement["issue_date"])
+    if issued < key.valid_from or (key.valid_until and issued >= key.valid_until):
+        report.line("FAIL", "signature: key was not in service on the issue date")
+    elif key.revoked_from and issued >= key.revoked_from:
+        report.line("FAIL", f"signature: key revoked from {key.revoked_from}")
+    elif key.revoked_from:
+        # Whoever holds a compromised key can backdate issue_date. Only the Bitcoin
+        # block date of the timestamp shows the statement existed before revocation,
+        # and this checker does not read that date from the ots client's output.
+        report.line(
+            "NOT CHECKED",
+            f"signature: key revoked (compromise) from {key.revoked_from}; rely on this "
+            f"statement only if the Bitcoin block date below is before {key.revoked_from}",
+        )
+    return True
+
+
 def cmd_statement(args: argparse.Namespace) -> int:
     report = Report()
     signed_path = Path(args.signed)
@@ -541,36 +666,16 @@ def cmd_statement(args: argparse.Namespace) -> int:
         return report.exit_code()
     digest = statement_sha256(statement)
     print(f"statement    {digest}")
+
+    # 1. Signature against a published key valid on the issue date.
+    if not _check_statement_signature(report, statement, signature, Path(args.keys)):
+        return report.exit_code()
+    # Printed only once the signature is checked, and as the statement's own claim.
     print(
-        f"rating       {statement['rating_id']} issue {statement['issue_number']}, "
+        f"it states    rating {statement['rating_id']} issue {statement['issue_number']}, "
         f"letter {statement['letter']}, issued {statement['issue_date']}, "
         f"review {statement['review_date']}, rule book {statement['rule_book']['version']}"
     )
-
-    # 1. Signature against a published key valid on the issue date.
-    try:
-        keys = load_keyring(Path(args.keys))
-    except FormatError as exc:
-        report.line("FAIL", f"keys: {exc}")
-        return report.exit_code()
-    key = keys.get(statement["signing_key"])
-    issued = dt.date.fromisoformat(statement["issue_date"])
-    if key is None:
-        report.line("FAIL", "signature: signing key is not among the published keys")
-    elif not _verify(key, signature, canonical_bytes(statement)):
-        report.line("FAIL", f"signature: does not verify against key {key.fingerprint}")
-    else:
-        report.line("PASS", f"signature: valid, key {key.fingerprint} ({key.holder})")
-        if issued < key.valid_from or (key.valid_until and issued >= key.valid_until):
-            report.line("FAIL", "signature: key was not in service on the issue date")
-        elif key.revoked_from and issued >= key.revoked_from:
-            report.line("FAIL", f"signature: key revoked from {key.revoked_from}")
-        elif key.revoked_from:
-            report.line(
-                "WARN",
-                f"signature: key revoked from {key.revoked_from}; rely on it only if the "
-                "timestamp below confirms the statement existed before that date",
-            )
 
     # 2. The log.
     if args.log is None:
@@ -588,7 +693,7 @@ def cmd_statement(args: argparse.Namespace) -> int:
     proof = Path(args.ots) if args.ots else signed_path.with_name(signed_path.name + ".ots")
     check_timestamp(report, signed_path, proof, "timestamp")
 
-    today = dt.date.fromisoformat(args.today) if args.today else dt.datetime.now(dt.UTC).date()
+    today = _date(args.today, "--today") if args.today else dt.datetime.now(dt.UTC).date()
     if today > dt.date.fromisoformat(statement["review_date"]):
         report.line("NOTE", f"past review date ({statement['review_date']})")
     return report.exit_code()
@@ -670,7 +775,6 @@ class StatusKey:
     fingerprint: str
     public_key: Ed25519PublicKey
     valid_from: dt.date
-    endorsed_by: str
 
 
 def validate_attestation(doc: Any) -> tuple[dict[str, Any], bytes]:
@@ -690,6 +794,8 @@ def validate_attestation(doc: Any) -> tuple[dict[str, Any], bytes]:
         raise FormatError(f"status must be one of {', '.join(ATTESTATION_STATUSES)}")
     replaced = body["replaced_by"]
     if replaced is not None:
+        if body["status"] != "replaced":
+            raise FormatError("replaced_by must be null unless status is replaced")
         if not isinstance(replaced, dict):
             raise FormatError("replaced_by must be null or an object")
         _exact_keys(replaced, {"issue_number", "issue_date"}, "replaced_by")
@@ -725,46 +831,15 @@ def _endorsing_key(keyring: dict[str, SigningKey], record: dict[str, Any], what:
 def load_status_key(
     data: bytes, filename: str, keyring: dict[str, SigningKey]
 ) -> tuple[StatusKey, SigningKey]:
-    doc = load_canonical(data, filename)
-    _exact_keys(
-        doc,
-        {
-            "format",
-            "algorithm",
-            "public_key",
-            "fingerprint",
-            "holder",
-            "valid_from",
-            "endorsed_by",
-            "endorsement",
-        },
-        filename,
+    doc, public_key, valid_from = _key_record(
+        data, filename, STATUS_KEY_FORMAT, {"endorsed_by", "endorsement"}
     )
-    _ascii_strings(doc, filename)
-    if doc["format"] != STATUS_KEY_FORMAT or doc["algorithm"] != "ed25519":
-        raise FormatError(f"{filename}: not a {STATUS_KEY_FORMAT} ed25519 key")
-    raw = _b64(doc["public_key"], "public_key", 32)
-    if key_fingerprint(raw) != doc["fingerprint"]:
-        raise FormatError(f"{filename}: fingerprint does not match the public key")
-    if filename != f"{doc['fingerprint']}.json":
-        raise FormatError(f"{filename}: status key files are named <fingerprint>.json")
-    if not isinstance(doc["holder"], str) or not doc["holder"]:
-        raise FormatError(f"{filename}: holder must be named")
-    valid_from = _date(doc["valid_from"], "valid_from")
     endorser = _endorsing_key(keyring, doc, filename)
     if valid_from < endorser.valid_from or (
         endorser.valid_until and valid_from >= endorser.valid_until
     ):
         raise FormatError(f"{filename}: endorsed by a key that was not in service on valid_from")
-    return (
-        StatusKey(
-            doc["fingerprint"],
-            Ed25519PublicKey.from_public_bytes(raw),
-            valid_from,
-            doc["endorsed_by"],
-        ),
-        endorser,
-    )
+    return StatusKey(doc["fingerprint"], public_key, valid_from), endorser
 
 
 def retirement_date(
@@ -821,12 +896,10 @@ def _check_status_signature(
         report.line("FAIL", "status key: not yet valid when the answer was given")
     if retired is not None and checked.date() >= retired:
         report.line("FAIL", f"status key: retired from {retired}")
-    try:
-        key.public_key.verify(signature, canonical_bytes(body))
-    except InvalidSignature:
-        report.line("FAIL", "signature: does not verify against the status key")
-    else:
+    if _verify(key, signature, canonical_bytes(body)):
         report.line("PASS", "signature: valid")
+    else:
+        report.line("FAIL", "signature: does not verify against the status key")
 
 
 def _check_status_claims(report: Report, body: dict[str, Any], args: argparse.Namespace) -> None:
@@ -840,13 +913,18 @@ def _check_status_claims(report: Report, body: dict[str, Any], args: argparse.Na
     checked = _checked_at(body["checked_at"])
     now = _checked_at(args.now) if args.now else dt.datetime.now(dt.UTC)
     age = int((now - checked).total_seconds())
-    if args.max_age is not None and age > args.max_age:
-        report.line("FAIL", f"age: {age} seconds, more than the {args.max_age} allowed")
-    elif args.max_age is not None and age < -60:
+    if age < -60:
         report.line("FAIL", "age: checked_at is in the future")
+    elif args.max_age is not None and age > args.max_age:
+        report.line("FAIL", f"age: {age} seconds, more than the {args.max_age} allowed")
     else:
         report.line("PASS" if args.max_age is not None else "NOTE", f"age: {age} seconds")
-    if args.statement:
+    if not args.statement:
+        report.line(
+            "NOT CHECKED",
+            "statement: none given (--statement); this answer could be about any rating",
+        )
+    else:
         try:
             signed = load_canonical(Path(args.statement).read_bytes(), Path(args.statement).name)
             statement, _ = validate_signed(signed)
@@ -863,11 +941,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     report = Report()
     path = Path(args.attestation)
     try:
-        doc = json.loads(path.read_bytes().decode("utf-8"))
-        body, signature = validate_attestation(doc)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        report.line("FAIL", f"{path.name}: not valid JSON ({exc})")
-        return report.exit_code()
+        # Saved from a web response, so any JSON layout is accepted; the signature
+        # is over the canonical bytes of the parsed answer.
+        body, signature = validate_attestation(parse_json(path.read_bytes(), path.name))
     except FormatError as exc:
         report.line("FAIL", str(exc))
         return report.exit_code()
@@ -909,7 +985,12 @@ def main(argv: list[str] | None = None) -> int:
     sa.add_argument("--now", help="time to judge age against (YYYY-MM-DDTHH:MM:SSZ)")
     sa.set_defaults(func=cmd_status)
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (OSError, FormatError) as exc:
+        # A file that cannot be read, or a bad --today or --now: a failed check.
+        Report().line("FAIL", str(exc))
+        return 1
 
 
 if __name__ == "__main__":

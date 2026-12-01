@@ -12,7 +12,7 @@
     "signature": {
       "description": "64-byte Ed25519 signature, standard padded base64 (88 characters).",
       "type": "string",
-      "pattern": "^[A-Za-z0-9+/]{86}==$"
+      "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$"
     }
   }
 }

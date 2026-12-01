@@ -18,7 +18,7 @@
       "minProperties": 1,
       "maxProperties": 2,
       "propertyNames": {"pattern": "^[0-9a-f]{64}$"},
-      "additionalProperties": {"type": "string", "pattern": "^[A-Za-z0-9+/]{86}==$"}
+      "additionalProperties": {"type": "string", "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$"}
     }
   },
   "$defs": {
