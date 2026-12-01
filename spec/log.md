@@ -56,14 +56,12 @@ each entry names the one before it, a confirmed timestamp on head *N* proves the
 log up to line *N* existed by that Bitcoin block. A reader checks it with
 
 ```
-ots verify log/heads/000003.json.ots
 python checker/check_rating.py log log/entries.jsonl --head log/heads/000003.json
 ```
 
-`ots verify` asks a Bitcoin node on the reader's computer. Without one,
-`ots --no-bitcoin verify log/heads/000003.json.ots` prints the block number and the
-merkle root that block must have, to compare on any block explorer; the checker does the
-same and reports the head's timestamp as not checked.
+which follows the head's proof to a Bitcoin block and asks two public block explorers
+for that block, so no Bitcoin node is needed. With a node of your own,
+`ots verify log/heads/000003.json.ots` checks the same proof.
 
 Heads are never edited either; a proof upgraded from pending to confirmed by
 `ots upgrade` replaces only its `.ots` file.

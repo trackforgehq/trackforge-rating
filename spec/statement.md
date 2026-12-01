@@ -113,16 +113,17 @@ The signed statement is a second canonical-JSON document:
 
 The signed statement file is timestamped with OpenTimestamps as a standard detached
 proof beside it, `rating-<rating_id>.signed.json.ots`, made for the SHA-256 of the
-file's bytes, so that
+file's bytes. The checker follows it with the statement's other checks:
 
 ```
-ots verify rating-<rating_id>.signed.json.ots
+python checker/check_rating.py statement rating-<rating_id>.signed.json --keys keys --log log/entries.jsonl
 ```
 
-checks it, asking a Bitcoin node on the reader's computer. Without one,
-`ots --no-bitcoin verify rating-<rating_id>.signed.json.ots` prints the block number and
-the merkle root that block must have, to compare on any block explorer; the checker does
-the same and reports the timestamp as not checked.
+It reads the proof down to the merkle root of the Bitcoin block it reaches and asks two
+public block explorers (blockstream.info and mempool.space, or any Esplora API given with
+`--bitcoin-explorer`) for that block; every one that answers must agree. No Bitcoin node
+is needed. With a node of your own, `ots verify rating-<rating_id>.signed.json.ots`
+checks the same proof.
 
 Stamping the signed file rather than the bare statement also proves when the signature
 existed, which keeps signatures made before a key compromise usable (see

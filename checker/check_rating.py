@@ -9,27 +9,32 @@ questions about a signed rating statement:
    issue date?
 2. Is its hash in the public log, is the log's chain of hashes intact, and is
    the statement still current (not replaced or withdrawn)?
-3. Does the OpenTimestamps proof belong to this exact file, and (when the
-   ``ots`` client is installed) does Bitcoin confirm it?
+3. Does the OpenTimestamps proof belong to this exact file, and does Bitcoin
+   confirm it? The checker follows the proof itself and asks two public block
+   explorers (blockstream.info and mempool.space) for the block it reaches;
+   only the block's height is sent. No OpenTimestamps client or Bitcoin node
+   is needed.
 
 Usage::
 
     python check_rating.py statement SIGNED.json --keys keys/ --log log/entries.jsonl
     python check_rating.py log log/entries.jsonl --head log/heads/000003.json
+    python check_rating.py rule-book rule-book/v2.8.json
     python check_rating.py status ATTESTATION.json --keys keys/ --nonce YOUR_NONCE \
         --statement SIGNED.json [--max-age SECONDS] [--status-keys status-keys/]
 
 Exit codes: 0 genuine, current and fully checked; 1 a check failed;
-3 nothing failed but something could not be checked (no log given, ``ots``
-not installed or no Bitcoin node, timestamp still pending, a key revoked for
-compromise, no nonce or no statement given to ``status``); 4 genuine but
+3 nothing failed but something could not be checked (no log given, no block
+explorer reachable, timestamp still pending, a key revoked for compromise with
+no confirmed timestamp, no nonce or no statement given to ``status``); 4 genuine but
 replaced or withdrawn.
 
 ``status`` checks a saved signed answer from the live check (the
 ``attestation`` member of its response): see ``../spec/status.md``.
 
 The formats are specified in ``../spec/``. Requires Python 3.11+ and the
-``cryptography`` package pinned in ``requirements.txt``.
+``cryptography`` package pinned in ``requirements.txt``. To ask
+only your own node, pass ``--bitcoin-explorer`` with its Esplora address.
 """
 
 from __future__ import annotations
@@ -41,9 +46,12 @@ import datetime as dt
 import hashlib
 import json
 import re
-import shutil
-import subprocess
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -528,6 +536,26 @@ def check_head(head_data: bytes, filename: str, state: LogState) -> dict[str, An
 # ---------------------------------------------------------------------------
 # OpenTimestamps
 # ---------------------------------------------------------------------------
+#
+# The checker follows the proof itself, from the file's SHA-256 to the merkle
+# root of the Bitcoin block it reaches, then asks public block explorers what
+# that block's merkle root is. No OpenTimestamps client and no Bitcoin node.
+
+OTS_BITCOIN = bytes.fromhex("0588960d73d71901")
+OTS_PENDING = bytes.fromhex("83dfe30d2ef90c8e")
+_OTS_HASHES = {0x08: "sha256", 0x02: "sha1", 0x03: "ripemd160"}
+_OTS_OPS = (0xF0, 0xF1, 0xF2, 0xF3, 0x67, *_OTS_HASHES)
+_OTS_LIMIT = 4096  # the longest operand, message or attestation accepted
+_OTS_DEPTH = 256
+#: The most Bitcoin blocks asked about for one proof; a genuine proof reaches one or two.
+_OTS_BLOCKS = 10
+
+#: Block explorers run by unconnected operators, both serving the Esplora API.
+#: Each is sent only a block height, and every one that answers must agree.
+EXPLORERS = ("https://blockstream.info/api", "https://mempool.space/api")
+#: No Bitcoin block is older than 3 January 2009.
+_FIRST_BLOCK = 1230940800
+_THIS_COMPUTER = ("localhost", "127.0.0.1", "::1")
 
 
 def ots_stamped_digest(proof: bytes) -> str:
@@ -538,72 +566,254 @@ def ots_stamped_digest(proof: bytes) -> str:
     return proof[len(header) : len(header) + 32].hex()
 
 
-# Lines the ots client prints (opentimestamps-client 0.8.0, checked 1 Dec 2026).
-OTS_NO_NODE = ("Could not connect to Bitcoin node", "Could not connect to local Bitcoin node")
-OTS_NOT_SYNCED = re.compile(r"Bitcoin block height \d+ not found; \d+ is highest known block")
-OTS_PENDING = re.compile(r"Calendar \S+: Pending confirmation in Bitcoin blockchain")
-OTS_MANUAL = re.compile(
-    r"To verify manually, check that Bitcoin block (\d+) has merkleroot ([0-9a-f]{64})"
-)
+@dataclass(frozen=True)
+class BitcoinAttestation:
+    height: int
+    merkle_root: str  # as block explorers print it
 
 
-def _run_ots(ots: str, argv: list[str]) -> tuple[int, list[str]] | None:
-    """Run the ots client; returns (exit code, non-empty output lines), or None on timeout."""
-    try:
-        run = subprocess.run(  # noqa: S603 - fixed argument list, no shell
-            [ots, *argv],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=300,
-        )
-    except subprocess.TimeoutExpired:
+@dataclass
+class OtsProof:
+    bitcoin: list[BitcoinAttestation] = field(default_factory=list)
+    pending: list[str] = field(default_factory=list)
+
+
+class _ProofReader:
+    def __init__(self, data: bytes, pos: int = 0) -> None:
+        self.data, self.pos = data, pos
+
+    def take(self, count: int) -> bytes:
+        if self.pos + count > len(self.data):
+            raise FormatError("the timestamp proof is cut short")
+        chunk = self.data[self.pos : self.pos + count]
+        self.pos += count
+        return chunk
+
+    def varuint(self) -> int:
+        value = 0
+        for shift in range(0, 63, 7):
+            b = self.take(1)[0]
+            value |= (b & 0x7F) << shift
+            if not b & 0x80:
+                return value
+        raise FormatError("a number in the timestamp proof is too long")
+
+    def varbytes(self) -> bytes:
+        length = self.varuint()
+        if length > _OTS_LIMIT:
+            raise FormatError("a field in the timestamp proof is too long")
+        return self.take(length)
+
+    def peek(self) -> int | None:
+        return self.data[self.pos] if self.pos < len(self.data) else None
+
+
+def _ots_apply(tag: int, msg: bytes | None, operand: bytes) -> bytes | None:
+    """The message after one operation; None once the path cannot be followed
+    (keccak256 is not in hashlib, and some builds lack ripemd160)."""
+    if msg is None or tag == 0x67:
         return None
-    lines = [line.strip() for line in (run.stdout + "\n" + run.stderr).splitlines()]
-    return run.returncode, [line for line in lines if line]
+    if tag == 0xF0:
+        result = msg + operand
+    elif tag == 0xF1:
+        result = operand + msg
+    elif tag == 0xF2:
+        result = msg[::-1]
+    elif tag == 0xF3:
+        result = msg.hex().encode("ascii")
+    else:
+        try:
+            result = hashlib.new(_OTS_HASHES[tag], msg).digest()
+        except ValueError:
+            return None
+    if len(result) > _OTS_LIMIT:
+        raise FormatError("the timestamp proof builds a message that is too long")
+    return result
 
 
-def ots_verify(proof_path: Path, target: Path) -> tuple[str, str]:
-    """Run ``ots verify``; returns (confirmed | pending | failed | not checked, detail).
+def _ots_attestation(reader: _ProofReader, msg: bytes | None, out: OtsProof) -> None:
+    tag = reader.take(8)
+    payload = _ProofReader(reader.varbytes())
+    if tag == OTS_PENDING:
+        try:
+            out.pending.append(payload.varbytes().decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise FormatError("a calendar address in the timestamp proof is not text") from exc
+    elif tag == OTS_BITCOIN:
+        height = payload.varuint()
+        if msg is not None and len(msg) == 32:
+            out.bitcoin.append(BitcoinAttestation(height, msg[::-1].hex()))
+    else:
+        return  # another chain's attestation: not read
+    if payload.peek() is not None:
+        raise FormatError("an attestation in the timestamp proof has extra bytes")
 
-    The ``ots`` client (``pip install opentimestamps-client``) checks the proof
-    against Bitcoin block headers from a running Bitcoin node. Without one, the
-    proof is not checked and the detail names the block and merkle root to look
-    up instead. A proof made in the last few hours is pending until
-    ``ots upgrade`` completes it.
+
+def _ots_step(reader: _ProofReader, msg: bytes | None, depth: int, out: OtsProof) -> None:
+    tag = reader.take(1)[0]
+    if tag == 0x00:
+        _ots_attestation(reader, msg, out)
+        return
+    if tag not in _OTS_OPS:
+        raise FormatError(f"the timestamp proof has an unknown operation {tag:#04x}")
+    operand = reader.varbytes() if tag in (0xF0, 0xF1) else b""
+    _ots_tree(reader, _ots_apply(tag, msg, operand), depth + 1, out)
+
+
+def _ots_tree(reader: _ProofReader, msg: bytes | None, depth: int, out: OtsProof) -> None:
+    if depth > _OTS_DEPTH:
+        raise FormatError("the timestamp proof is nested too deeply")
+    while reader.peek() == 0xFF:  # a fork: this branch, then the rest
+        reader.take(1)
+        _ots_step(reader, msg, depth, out)
+    _ots_step(reader, msg, depth, out)
+
+
+def read_ots_proof(proof: bytes) -> OtsProof:
+    """The Bitcoin blocks a proof reaches, with the merkle root each must have,
+    and the calendars it still waits on. Raises ``FormatError`` when malformed."""
+    digest = bytes.fromhex(ots_stamped_digest(proof))
+    reader = _ProofReader(proof, len(OTS_MAGIC + OTS_VERSION + OTS_SHA256) + 32)
+    out = OtsProof()
+    _ots_tree(reader, digest, 0, out)
+    if reader.peek() is not None:
+        raise FormatError("the timestamp proof has bytes after its end")
+    return out
+
+
+class ExplorerError(Exception):
+    """A block explorer could not be asked, or its answer could not be used."""
+
+
+def explorer_url(url: str) -> str:
+    """``https`` anywhere; plain ``http`` only to this computer (your own node)."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in _THIS_COMPUTER):
+        return url.rstrip("/")
+    raise argparse.ArgumentTypeError(
+        "a block explorer address must start with https (plain http only for this computer)"
+    )
+
+
+class _ExplorerRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, *rest: Any) -> Any:
+        newurl = str(rest[-1])  # (fp, code, msg, headers, newurl)
+        try:
+            explorer_url(newurl)
+        except argparse.ArgumentTypeError as exc:
+            raise ExplorerError("it redirected to a plain http address") from exc
+        if urllib.parse.urlsplit(newurl).scheme != req.type:
+            raise ExplorerError("it redirected to another kind of address")
+        return super().redirect_request(req, *rest)
+
+
+def _explorer_get(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "trackforge-check-rating"})  # noqa: S310 - https or this computer, see explorer_url
+    with urllib.request.build_opener(_ExplorerRedirect).open(request, timeout=20) as reply:
+        body: bytes = reply.read(1_000_000)
+    return body
+
+
+def fetch_block(explorer: str, height: int) -> tuple[str, int]:
+    """The merkle root (as explorers print it) and Unix time of Bitcoin block
+    ``height``, from an Esplora API. Raises ``ExplorerError`` saying why not."""
+    try:
+        block_hash = _explorer_get(f"{explorer}/block-height/{height}").decode("ascii").strip()
+        if not HEX64.fullmatch(block_hash):
+            raise ExplorerError("it did not answer with a block hash")
+        info = json.loads(_explorer_get(f"{explorer}/block/{block_hash}"))
+        root, when = info["merkle_root"], info["timestamp"]
+    except ExplorerError:
+        raise
+    except (urllib.error.URLError, OSError) as exc:
+        raise ExplorerError(f"it could not be reached ({exc})") from exc
+    except (ValueError, KeyError, TypeError) as exc:  # includes bad JSON and non-ASCII
+        raise ExplorerError("its answer was not what was expected") from exc
+    if not isinstance(root, str) or not HEX64.fullmatch(root.lower()) or type(when) is not int:
+        raise ExplorerError("its answer was not what was expected")
+    if not _FIRST_BLOCK <= when <= time.time() + 7200:
+        raise ExplorerError("it gave a block time no Bitcoin block can have")
+    return root.lower(), when
+
+
+def moment(unix: int) -> str:
+    return dt.datetime.fromtimestamp(unix, dt.UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _ask_explorers(
+    att: BitcoinAttestation, explorers: Sequence[str]
+) -> tuple[str, list[str], int | None]:
+    """(confirmed | refuted | disagree | unreached, hosts that answered or why not, time)."""
+    answers: dict[str, tuple[str, int]] = {}
+    trouble: list[str] = []
+    for url in explorers:
+        host = urllib.parse.urlsplit(url).hostname or url
+        try:
+            answers[host] = fetch_block(url, att.height)
+        except ExplorerError as exc:
+            trouble.append(f"{host}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - no answer of any shape is our crash
+            trouble.append(f"{host}: its answer could not be read ({type(exc).__name__})")
+    roots = {root for root, _ in answers.values()}
+    if not roots:
+        return "unreached", trouble, None
+    if len(roots) > 1:
+        return "disagree", [f"the block explorers disagree about block {att.height}"], None
+    if roots != {att.merkle_root}:
+        return "refuted", sorted(answers), None
+    return "confirmed", sorted(answers), min(when for _, when in answers.values())
+
+
+def bitcoin_confirm(
+    proof: OtsProof, explorers: Sequence[str], what: str = "file"
+) -> tuple[str, str, int | None]:
+    """(confirmed | failed | pending | not checked, detail, Unix time of the block).
+
+    One Bitcoin path that every answering explorer confirms is enough, as for
+    the OpenTimestamps client. A path they all refute fails the proof only
+    when no other path confirms it.
     """
-    ots = shutil.which("ots")
-    if ots is None:
-        return "not checked", "the ots client is not installed (pip install opentimestamps-client)"
-    # Absolute paths, so no file name can be read as an option.
-    files = ["-f", str(target.resolve()), str(proof_path.resolve())]
-    result = _run_ots(ots, ["verify", *files])
-    if result is None:
-        return "not checked", "ots verify did not answer within 300 seconds"
-    code, lines = result
-    last = lines[-1] if lines else ""
-    # Match the client's own lines in full, never a word inside a file name it echoes.
-    if code == 0 and any(line.startswith("Success! Bitcoin block") for line in lines):
-        return "confirmed", last
-    refuted = [line for line in lines if line.startswith("Bitcoin verification failed")]
-    if refuted:
-        return "failed", refuted[0]
-    if any(line.startswith(OTS_NO_NODE) or OTS_NOT_SYNCED.fullmatch(line) for line in lines):
-        offline = _run_ots(ots, ["--no-bitcoin", "verify", *files])
-        found = [m.groups() for m in map(OTS_MANUAL.fullmatch, offline[1] if offline else []) if m]
-        blocks = " or ".join(
-            f"block {h} has merkle root {root}" for h, root in dict.fromkeys(found)
-        )
-        if blocks:
+    if not proof.bitcoin:
+        if proof.pending:
+            where = ", ".join(dict.fromkeys(proof.pending))
             return (
-                "not checked",
-                f"no Bitcoin node to ask; check on a block explorer that Bitcoin {blocks}",
+                "pending",
+                f"waiting for Bitcoin at {where}; a proof is complete a few hours after "
+                "stamping (ots upgrade, or get the proof again)",
+                None,
             )
-        return "not checked", f"no Bitcoin node to ask: {last}"
-    if any(OTS_PENDING.fullmatch(line) for line in lines):
-        return "pending", last
-    return "failed", last or f"ots exited {code}"
+        return "not checked", "the proof reaches no Bitcoin block this checker can follow", None
+    refuted: list[BitcoinAttestation] = []
+    unsettled: list[str] = []
+    blocks = list(dict.fromkeys(proof.bitcoin))
+    if len(blocks) > _OTS_BLOCKS:
+        return (
+            "failed",
+            f"the proof reaches {len(blocks)} Bitcoin blocks; no genuine proof does",
+            None,
+        )
+    for att in blocks:
+        outcome, notes, when = _ask_explorers(att, explorers)
+        if outcome == "confirmed" and when is not None:
+            return (
+                "confirmed",
+                f"Bitcoin block {att.height}, dated {moment(when)}, commits to this {what} "
+                f"(block data from {' and '.join(notes)})",
+                when,
+            )
+        if outcome == "refuted":
+            refuted.append(att)
+        else:
+            unsettled.extend(notes)
+    if refuted and not unsettled:
+        return "failed", f"Bitcoin block {refuted[0].height} does not commit to this {what}", None
+    manual = " or ".join(f"block {a.height} has merkle root {a.merkle_root}" for a in blocks)
+    return (
+        "not checked",
+        f"{'; '.join(dict.fromkeys(unsettled))}. To check by hand, confirm on any block "
+        f"explorer that Bitcoin {manual}",
+        None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -632,45 +842,57 @@ class Report:
         return 3 if self.unchecked else 0
 
 
-def check_timestamp(report: Report, target: Path, proof_path: Path, label: str) -> None:
+def check_timestamp(
+    report: Report,
+    stamped: bytes,
+    proof_path: Path,
+    label: str,
+    explorers: Sequence[str],
+    what: str = "file",
+) -> int | None:
+    """Report on the timestamp proof of ``stamped`` (a file's bytes); returns the
+    Unix time of the Bitcoin block that confirms it, or None."""
     if not proof_path.exists():
         report.line("NOT CHECKED", f"{label}: no timestamp proof at {proof_path}")
-        return
+        return None
+    proof_bytes = proof_path.read_bytes()
     try:
-        stamped = ots_stamped_digest(proof_path.read_bytes())
+        if ots_stamped_digest(proof_bytes) != sha256_hex(stamped):
+            report.line("FAIL", f"{label}: the timestamp proof is for a different {what}")
+            return None
+        proof = read_ots_proof(proof_bytes)
     except FormatError as exc:
         report.line("FAIL", f"{label}: {exc}")
-        return
-    if stamped != sha256_hex(target.read_bytes()):
-        report.line("FAIL", f"{label}: the timestamp proof is for a different file")
-        return
-    report.line("PASS", f"{label}: timestamp proof is for this file")
-    verdict, detail = ots_verify(proof_path, target)
+        return None
+    report.line("PASS", f"{label}: timestamp proof is for this {what}")
+    verdict, detail, when = bitcoin_confirm(proof, explorers, what)
     if verdict == "confirmed":
-        report.line("PASS", f"{label}: Bitcoin confirms it: {detail}")
+        report.line("PASS", f"{label}: {detail}")
     elif verdict == "failed":
-        report.line("FAIL", f"{label}: ots verify failed: {detail}")
+        report.line("FAIL", f"{label}: {detail}")
     else:
         report.line("NOT CHECKED", f"{label}: Bitcoin confirmation {verdict}: {detail}")
+    return when
 
 
 def _check_statement_signature(
     report: Report, statement: dict[str, Any], signature: bytes, keys_dir: Path
-) -> bool:
-    """The signature and the key's service dates. False when the signature does
-    not verify (or the keys cannot be read), so nothing the statement claims is shown."""
+) -> tuple[bool, dt.date | None]:
+    """The signature and the key's service dates: (verified, the date the key
+    was revoked for compromise, which the timestamp must come before). Not
+    verified (or the keys cannot be read) means nothing the statement claims is shown."""
     try:
         keys = load_keyring(keys_dir)
     except FormatError as exc:
         report.line("FAIL", f"keys: {exc}")
-        return False
+        return False, None
     key = keys.get(statement["signing_key"])
     if key is None:
         report.line("FAIL", "signature: signing key is not among the published keys")
-        return False
+        return False, None
     if not _verify(key, signature, canonical_bytes(statement)):
         report.line("FAIL", f"signature: does not verify against key {key.fingerprint}")
-        return False
+        return False, None
     report.line("PASS", f"signature: valid, key {key.fingerprint} ({key.holder})")
     issued = dt.date.fromisoformat(statement["issue_date"])
     if issued < key.valid_from or (key.valid_until and issued >= key.valid_until):
@@ -679,14 +901,32 @@ def _check_statement_signature(
         report.line("FAIL", f"signature: key revoked from {key.revoked_from}")
     elif key.revoked_from:
         # Whoever holds a compromised key can backdate issue_date. Only the Bitcoin
-        # block date of the timestamp shows the statement existed before revocation,
-        # and this checker does not read that date from the ots client's output.
+        # block date of the timestamp shows the statement existed before revocation.
+        return True, key.revoked_from
+    return True, None
+
+
+def _check_signed_before_revocation(report: Report, revoked: dt.date, when: int | None) -> None:
+    """A key revoked for compromise: the statement counts only if a Bitcoin block
+    dated before the revocation date confirms its timestamp (spec/keys.md)."""
+    if when is None:
         report.line(
             "NOT CHECKED",
-            f"signature: key revoked (compromise) from {key.revoked_from}; rely on this "
-            f"statement only if the Bitcoin block date below is before {key.revoked_from}",
+            f"signature: key revoked (compromise) from {revoked}; with no Bitcoin "
+            "confirmation of the timestamp, nothing shows it was signed before then",
         )
-    return True
+    elif dt.datetime.fromtimestamp(when, dt.UTC).date() < revoked:
+        report.line(
+            "PASS",
+            f"signature: made before the key was revoked on {revoked} "
+            f"(Bitcoin block dated {moment(when)})",
+        )
+    else:
+        report.line(
+            "FAIL",
+            f"signature: key revoked (compromise) from {revoked}, and the Bitcoin block "
+            f"is dated {moment(when)}, not before",
+        )
 
 
 def cmd_statement(args: argparse.Namespace) -> int:
@@ -703,7 +943,8 @@ def cmd_statement(args: argparse.Namespace) -> int:
     print(f"statement    {digest}")
 
     # 1. Signature against a published key valid on the issue date.
-    if not _check_statement_signature(report, statement, signature, Path(args.keys)):
+    verified, revoked = _check_statement_signature(report, statement, signature, Path(args.keys))
+    if not verified:
         return report.exit_code()
     # Printed only once the signature is checked, and as the statement's own claim.
     print(
@@ -726,7 +967,9 @@ def cmd_statement(args: argparse.Namespace) -> int:
 
     # 3. The timestamp on the signed file.
     proof = Path(args.ots) if args.ots else signed_path.with_name(signed_path.name + ".ots")
-    check_timestamp(report, signed_path, proof, "timestamp")
+    when = check_timestamp(report, signed_bytes, proof, "timestamp", args.bitcoin_explorer)
+    if revoked:
+        _check_signed_before_revocation(report, revoked, when)
 
     today = _date(args.today, "--today") if args.today else dt.datetime.now(dt.UTC).date()
     if today > dt.date.fromisoformat(statement["review_date"]):
@@ -784,9 +1027,30 @@ def cmd_log(args: argparse.Namespace) -> int:
             report.line("FAIL", str(exc))
             continue
         report.line("PASS", f"head {parsed['seq']}: matches the log")
-        check_timestamp(
-            report, head_path, head_path.with_name(head_path.name + ".ots"), f"head {parsed['seq']}"
-        )
+        proof = head_path.with_name(head_path.name + ".ots")
+        label = f"head {parsed['seq']}"
+        check_timestamp(report, head_path.read_bytes(), proof, label, args.bitcoin_explorer)
+    return report.exit_code()
+
+
+def cmd_rule_book(args: argparse.Namespace) -> int:
+    """A published rule book's hash, and the Bitcoin timestamp of that hash.
+
+    The hash is the SHA-256 of the file's canonical JSON. Its proof commits to
+    the hash's 32 bytes, so that is what is checked against Bitcoin."""
+    report = Report()
+    path = Path(args.rule_book)
+    try:
+        digest = sha256_hex(canonical_bytes(json.loads(path.read_bytes())))
+    except ValueError as exc:
+        report.line("FAIL", f"{path.name}: not JSON ({exc})")
+        return report.exit_code()
+    print(f"rule book    {digest}")
+    name = f"rule-book-{path.stem}.ots"  # beside the book, or in the repository's proofs/
+    beside, published = path.with_name(name), path.resolve().parent.parent / "proofs" / name
+    proof = Path(args.ots) if args.ots else beside if beside.exists() else published
+    explorers = args.bitcoin_explorer
+    check_timestamp(report, bytes.fromhex(digest), proof, "timestamp", explorers, "hash")
     return report.exit_code()
 
 
@@ -994,6 +1258,17 @@ def cmd_status(args: argparse.Namespace) -> int:
     return report.exit_code()
 
 
+def _explorer_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--bitcoin-explorer",
+        action="append",
+        type=explorer_url,
+        help="an Esplora API to ask for Bitcoin blocks instead of the defaults, such as "
+        "one on your own node (repeatable; default: " + " and ".join(EXPLORERS) + ")",
+    )
+    parser.set_defaults(bitcoin_explorer=None)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1003,11 +1278,20 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--log", help="the published log/entries.jsonl")
     st.add_argument("--ots", help="timestamp proof (default: <signed>.ots)")
     st.add_argument("--today", help="date to judge the review date against (YYYY-MM-DD)")
+    _explorer_option(st)
     st.set_defaults(func=cmd_statement)
     lg = sub.add_parser("log", help="check the log's chain and any timestamped heads")
     lg.add_argument("log", help="log/entries.jsonl")
     lg.add_argument("--head", action="append", help="a log/heads/<seq>.json file (repeatable)")
+    _explorer_option(lg)
     lg.set_defaults(func=cmd_log)
+    rb = sub.add_parser("rule-book", help="a rule book's hash and its Bitcoin timestamp")
+    rb.add_argument("rule_book", help="a published rule book, such as rule-book/v2.8.json")
+    rb.add_argument(
+        "--ots", help="its proof (default: rule-book-<version>.ots beside it, or in ../proofs/)"
+    )
+    _explorer_option(rb)
+    rb.set_defaults(func=cmd_rule_book)
     sa = sub.add_parser("status", help="check a saved signed answer from the live check")
     sa.add_argument("attestation", help="the attestation file (the response's attestation member)")
     sa.add_argument("--keys", required=True, help="the published keys/ directory")
@@ -1020,6 +1304,8 @@ def main(argv: list[str] | None = None) -> int:
     sa.add_argument("--now", help="time to judge age against (YYYY-MM-DDTHH:MM:SSZ)")
     sa.set_defaults(func=cmd_status)
     args = parser.parse_args(argv)
+    if hasattr(args, "bitcoin_explorer") and not args.bitcoin_explorer:
+        args.bitcoin_explorer = list(EXPLORERS)
     try:
         return args.func(args)
     except (OSError, FormatError) as exc:

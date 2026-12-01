@@ -82,10 +82,11 @@ The checker confirms, and does nothing else:
    [`spec/keys.md`](spec/keys.md));
 2. the statement's hash is in the log, the log's chain is intact, and whether the
    statement is current, replaced or withdrawn;
-3. the timestamp proof is for this exact file and, with the OpenTimestamps client
-   installed (`pip install opentimestamps-client`), that Bitcoin confirms it. The client
-   asks a running Bitcoin node; without one, the checker names the Bitcoin block and
-   merkle root to compare on any block explorer.
+3. the timestamp proof is for this exact file and that a Bitcoin block confirms it. The
+   checker follows the proof itself and asks two public block explorers, blockstream.info
+   and mempool.space, for that block (only its number is sent); every one that answers
+   must agree. No Bitcoin node or OpenTimestamps client is needed. To ask your own node
+   instead, pass `--bitcoin-explorer` with its Esplora address.
 
 Exit status: 0 genuine, current and fully checked; 1 a check failed; 3 nothing failed
 but something could not be checked; 4 genuine but replaced or withdrawn.
@@ -114,4 +115,11 @@ To check the log on its own:
 
 ```
 python checker/check_rating.py log log/entries.jsonl --head log/heads/000001.json
+```
+
+To check a rule book's hash and follow its Bitcoin timestamp (the proofs are in
+[`proofs/`](proofs/)):
+
+```
+python checker/check_rating.py rule-book rule-book/v2.8.json
 ```
