@@ -36,7 +36,7 @@ check a rating document is genuine, unaltered and still current.
 |---|---|
 | [`METHOD.md`](METHOD.md) | the method statement in prose |
 | [`rule-book/`](rule-book/) | the rule book in force (v2.8), byte for byte, with the earlier full versions beside it |
-| [`keys/`](keys/) | TrackForge's Ed25519 public signing key(s) and any rotation records |
+| [`keys/`](keys/) | TrackForge's public signing key(s) (Ed25519, or Ed25519 with ML-DSA-87) and any rotation records |
 | [`log/`](log/) | the hash-only log of issues, replacements and withdrawals, and its timestamped heads |
 | [`spec/`](spec/) | the formats: [statement](spec/statement.md), [log](spec/log.md), [keys](spec/keys.md), [signed status answers](spec/status.md), with JSON Schemas |
 | [`status-keys/`](status-keys/) | public keys that sign the live check's status answers |
@@ -110,6 +110,8 @@ python checker/check_rating.py status attestation.json --keys keys --nonce <your
 Exit status: 0 every check passed; 1 a check failed; 3 nothing failed but something
 could not be checked (no `--nonce` or no `--statement`); 4 genuine but replaced or
 withdrawn.
+Once the status key has an ML-DSA-87 half (format 2), the answer also carries
+`attestation_pq`; save it too and add `--attestation-pq attestation_pq.json`.
 
 To check the log on its own:
 

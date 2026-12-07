@@ -109,6 +109,32 @@ The signed statement is a second canonical-JSON document:
 - The file holds the canonical bytes, optionally followed by one newline.
 - Suggested file name: `rating-<rating_id>.signed.json`.
 
+### Signed statement, format 2
+
+A statement may instead be signed under a composite key, which holds an Ed25519 key and
+an ML-DSA-87 key (FIPS 204) and has one fingerprint ([keys.md](keys.md)). The statement
+itself does not change: it is still `trackforge-rating-statement/1`, and its
+`signing_key` is the composite key's fingerprint. The signed file is a different
+canonical-JSON document:
+
+```json
+{"format":"trackforge-signed-rating-statement/2","pq_signature":"<base64>","signature":"<base64>","statement":{...}}
+```
+
+- `signature` is the Ed25519 signature over the statement's canonical bytes, exactly as
+  in format 1, by the composite key's Ed25519 key. The check code printed on the Rating
+  Report is taken from it, so it is the same code a format 1 file would give.
+- `pq_signature` is the ML-DSA-87 signature (FIPS 204, pure mode) by the composite key's
+  ML-DSA-87 key over the same canonical bytes, with the context string
+  `TrackForge rating statement`. It is 4,627 bytes, in standard padded
+  base64 (6,172 characters).
+- A format 2 file counts only when **both** signatures verify. A format 2 file without
+  `pq_signature` is refused, and so is a format 1 file that has one. A format 2 file must
+  name a composite key, and a format 1 file must name an Ed25519-only key.
+- Everything else (the timestamp, the log, the file name) is as for format 1: the
+  OpenTimestamps proof is of the whole file's bytes, so it proves when both signatures
+  existed.
+
 ## Timestamp
 
 The signed statement file is timestamped with OpenTimestamps as a standard detached

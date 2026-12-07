@@ -1,17 +1,94 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:trackforge:rating:status-key-retirement:1",
-  "title": "TrackForge status key retirement, format 1",
-  "description": "status-keys/retired/<fingerprint>.json: a status key leaves service on `date`, by a rating signing key's endorsement. See status.md.",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["format", "fingerprint", "date", "reason", "endorsed_by", "endorsement"],
-  "properties": {
-    "format": {"const": "trackforge-status-key-retirement/1"},
-    "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
-    "reason": {"enum": ["scheduled", "compromise"]},
-    "endorsed_by": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "endorsement": {"type": "string", "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$"}
-  }
+  "title": "TrackForge status key retirement, formats 1 and 2",
+  "description": "status-keys/retired/<fingerprint>.json: a status key leaves service on `date`, by a rating signing key's endorsement. A format 2 (composite) status key is retired by a format 2 record only. See status.md.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "fingerprint",
+        "date",
+        "reason",
+        "endorsed_by",
+        "endorsement"
+      ],
+      "properties": {
+        "format": {
+          "const": "trackforge-status-key-retirement/1"
+        },
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "reason": {
+          "enum": [
+            "scheduled",
+            "compromise"
+          ]
+        },
+        "endorsed_by": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "endorsement": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "fingerprint",
+        "date",
+        "reason",
+        "endorsed_by",
+        "endorsement",
+        "pq_endorsement"
+      ],
+      "properties": {
+        "format": {
+          "const": "trackforge-status-key-retirement/2"
+        },
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "reason": {
+          "enum": [
+            "scheduled",
+            "compromise"
+          ]
+        },
+        "endorsed_by": {
+          "description": "Fingerprint of a composite (format 2) rating signing key published in keys/.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "endorsement": {
+          "description": "Ed25519 signature, 64 bytes, standard padded base64 (88 characters).",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$"
+        },
+        "pq_endorsement": {
+          "description": "4627-byte ML-DSA-87 signature (context \"TrackForge status key retirement\"), standard padded base64 (6172 characters).",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{6169}[AQgw]==$"
+        }
+      }
+    }
+  ]
 }

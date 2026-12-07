@@ -1,27 +1,58 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:trackforge:rating:key-rotation:1",
-  "title": "TrackForge key rotation, format 1",
-  "description": "keys/rotations/<seq, six digits>.json: ends a key's service (scheduled) or revokes it (compromise). Signatures are over the canonical JSON of the record without the signatures member. See keys.md for who must sign.",
+  "title": "TrackForge key rotation, formats 1 and 2",
+  "description": "keys/rotations/<seq, six digits>.json: ends a key's service (scheduled) or revokes it (compromise). Signatures are over the canonical JSON of the record without the signatures member (format 2: without pq_signatures as well). A format 2 record names a composite key and carries its ML-DSA-87 signature in pq_signatures. See keys.md for who must sign.",
   "type": "object",
-  "additionalProperties": false,
-  "required": ["format", "seq", "date", "old_key", "new_key", "reason", "signatures"],
-  "properties": {
-    "format": {"const": "trackforge-key-rotation/1"},
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "required": ["format", "seq", "date", "old_key", "new_key", "reason", "signatures"],
+      "properties": {
+        "format": {"const": "trackforge-key-rotation/1"},
+        "seq": {"$ref": "#/$defs/seq"},
+        "date": {"$ref": "#/$defs/date"},
+        "old_key": {"$ref": "#/$defs/fingerprint"},
+        "new_key": {"$ref": "#/$defs/new_key"},
+        "reason": {"$ref": "#/$defs/reason"},
+        "signatures": {"$ref": "#/$defs/signatures"}
+      }
+    },
+    {
+      "additionalProperties": false,
+      "required": ["format", "seq", "date", "old_key", "new_key", "reason", "signatures", "pq_signatures"],
+      "properties": {
+        "format": {"const": "trackforge-key-rotation/2"},
+        "seq": {"$ref": "#/$defs/seq"},
+        "date": {"$ref": "#/$defs/date"},
+        "old_key": {"$ref": "#/$defs/fingerprint"},
+        "new_key": {"$ref": "#/$defs/new_key"},
+        "reason": {"$ref": "#/$defs/reason"},
+        "signatures": {"$ref": "#/$defs/signatures"},
+        "pq_signatures": {
+          "description": "Composite fingerprint to 4627-byte ML-DSA-87 signature (context \"TrackForge rating key rotation\"), standard padded base64 (6172 characters); one for each composite key in signatures.",
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 2,
+          "propertyNames": {"pattern": "^[0-9a-f]{64}$"},
+          "additionalProperties": {"type": "string", "pattern": "^[A-Za-z0-9+/]{6169}[AQgw]==$"}
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "seq": {"type": "integer", "minimum": 1},
     "date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
-    "old_key": {"$ref": "#/$defs/fingerprint"},
     "new_key": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/fingerprint"}]},
     "reason": {"enum": ["scheduled", "compromise"]},
     "signatures": {
+      "description": "Fingerprint to 64-byte Ed25519 signature, standard padded base64 (88 characters). A composite key signs here with its Ed25519 half, under its composite fingerprint.",
       "type": "object",
       "minProperties": 1,
       "maxProperties": 2,
       "propertyNames": {"pattern": "^[0-9a-f]{64}$"},
       "additionalProperties": {"type": "string", "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$"}
     }
-  },
-  "$defs": {
-    "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
   }
 }

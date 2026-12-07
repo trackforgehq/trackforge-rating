@@ -1,4 +1,4 @@
-# Signed status answers, format 1
+# Signed status answers, formats 1 and 2
 
 A rating can be replaced, withdrawn or left past its review date at any time. The live
 check answers "is this rating still current?" in plain JSON. That answer proves nothing
@@ -118,3 +118,82 @@ answer whose `checked_at` is more than 60 seconds in the future is refused.
 Exit status: 0 every check passed and the status is `current` or `past_review_date`; 1 a
 check failed; 3 nothing failed but something could not be checked (no `--nonce` or no
 `--statement` given); 4 genuine, but the status is `replaced` or `withdrawn`.
+
+## Format 2: a post-quantum signature beside Ed25519
+
+Format 2 adds an ML-DSA-87 signature (FIPS 204, pure mode) beside Ed25519, under a
+**composite status key**. Format 1 is unchanged: the live answer's `attestation`
+member stays a format 1 envelope signed by the Ed25519 status key, and a checker
+pinned to format 1 keeps working. Format 2 is additive, in a sibling member, and is
+given only when TrackForge has made the composite key.
+
+### Composite status key record
+
+`status-keys/<composite fingerprint>.json`, canonical JSON, beside the format 1
+record of the same Ed25519 key:
+
+| Field | Meaning |
+|---|---|
+| `format` | `"trackforge-status-key/2"` |
+| `algorithm` | `"ed25519+ml-dsa-87"` |
+| `public_key` | the raw 32-byte Ed25519 public key (the same key as in the format 1 record), standard padded base64 |
+| `pq_public_key` | the raw 2,592-byte ML-DSA-87 public key, standard padded base64 |
+| `fingerprint` | SHA-256 of the 32 raw Ed25519 bytes followed by the 2,592 raw ML-DSA-87 bytes, lowercase hex |
+| `holder` | who holds the key (printable ASCII) |
+| `valid_from` | first day (UTC) the key may sign |
+| `endorsed_by` | fingerprint of a **composite** rating signing key (`trackforge-signing-key/2`) published in `keys/` |
+| `endorsement` | base64 Ed25519 signature by that rating key's Ed25519 half |
+| `pq_endorsement` | base64 ML-DSA-87 signature by that rating key's ML-DSA-87 half, context `TrackForge status key endorsement` |
+
+Both endorsements cover the same bytes: the canonical bytes of this record **without
+`endorsement` and without `pq_endorsement`**. Both must verify. The member set is closed.
+
+A composite record is endorsed by a composite rating key only: a rating key with no
+ML-DSA-87 half is refused, because an Ed25519-only endorsement under a composite
+fingerprint would let anyone who could break Ed25519 swap the post-quantum half. In the
+same way a format 1 status key record endorsed by a composite rating key is refused.
+
+### Composite retirement record
+
+`status-keys/retired/<composite fingerprint>.json`: the format 1 fields with `format`
+`"trackforge-status-key-retirement/2"` and one more, `pq_endorsement` (context
+`TrackForge status key retirement`). `endorsed_by` is a composite rating key, and both
+endorsements cover the canonical bytes of the record without `endorsement` and
+`pq_endorsement`. A composite status key is retired by a format 2 record only; a format
+1 record does not retire it. The date rule is the one of format 1.
+
+### Format 2 attestation
+
+The live answer, when a nonce is given and TrackForge holds the composite key, has a
+second member beside `attestation`:
+
+```json
+{"attestation": {...}, "attestation_pq": {"attestation": {...}, "signature": "...", "pq_signature": "..."}}
+```
+
+The `attestation_pq` body is the format 1 body with `format`
+`"trackforge-status-attestation/2"` and `status_key` the composite fingerprint; it has
+the same `checked_at`, `nonce` and answer as `attestation`. `signature` is Ed25519 by
+the key's Ed25519 half, and `pq_signature` ML-DSA-87 (context
+`TrackForge status attestation`), both over the canonical bytes of the body. The envelope
+and the body are closed sets, and both signatures must verify. Without the seed on the
+server the answer has no `attestation_pq`, and nothing else changes.
+
+### Checking format 2
+
+```
+python checker/check_rating.py status attestation.json --attestation-pq attestation_pq.json \
+    --keys keys --nonce <your nonce> --statement rating-<id>.signed.json
+```
+
+`attestation_pq.json` holds the response's `attestation_pq` member. The checker runs the
+same steps on it: the composite key from `status-keys/`, both endorsements by a
+composite rating key in service, retirement, both signatures, the nonce, the age and the
+statement; it prints those lines separately, marked `[post-quantum]`, and fails if the two
+answers do not say the same thing. `attestation_pq.json` may also be given alone as the
+first argument. The checker fails closed on a missing or extra member, a wrong length or
+any signature that does not verify. An answer without `attestation_pq` is checked exactly
+as in format 1.
+
+ML-DSA-87 contexts (ASCII): `TrackForge status key endorsement`,
+`TrackForge status key retirement` and `TrackForge status attestation`.

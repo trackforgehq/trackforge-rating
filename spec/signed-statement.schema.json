@@ -1,15 +1,37 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:trackforge:rating:signed-statement:1",
-  "title": "TrackForge signed rating statement, format 1",
-  "description": "A rating statement with James's Ed25519 signature over the statement's canonical JSON bytes. The whole file is itself canonical JSON and is what the OpenTimestamps proof stamps.",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["format", "statement", "signature"],
-  "properties": {
-    "format": {"const": "trackforge-signed-rating-statement/1"},
-    "statement": {"$ref": "urn:trackforge:rating:statement:1"},
-    "signature": {
+  "title": "TrackForge signed rating statement, formats 1 and 2",
+  "description": "A rating statement with James's signature over the statement's canonical JSON bytes: Ed25519 alone (format 1) or Ed25519 and ML-DSA-87 (format 2, signed under a composite key). The whole file is itself canonical JSON and is what the OpenTimestamps proof stamps. See statement.md.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "statement", "signature"],
+      "properties": {
+        "format": {"const": "trackforge-signed-rating-statement/1"},
+        "statement": {"$ref": "urn:trackforge:rating:statement:1"},
+        "signature": {"$ref": "#/$defs/ed25519_signature"}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "statement", "signature", "pq_signature"],
+      "properties": {
+        "format": {"const": "trackforge-signed-rating-statement/2"},
+        "statement": {"$ref": "urn:trackforge:rating:statement:1"},
+        "signature": {"$ref": "#/$defs/ed25519_signature"},
+        "pq_signature": {
+          "description": "4627-byte ML-DSA-87 signature (context \"TrackForge rating statement\"), standard padded base64 (6172 characters).",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{6169}[AQgw]==$"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "ed25519_signature": {
       "description": "64-byte Ed25519 signature, standard padded base64 (88 characters).",
       "type": "string",
       "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$"

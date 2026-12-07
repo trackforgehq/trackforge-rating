@@ -57,6 +57,7 @@ from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import mldsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 STATEMENT_FORMAT = "trackforge-rating-statement/1"
@@ -65,9 +66,24 @@ LOG_FORMAT = "trackforge-rating-log/1"
 HEAD_FORMAT = "trackforge-rating-log-head/1"
 KEY_FORMAT = "trackforge-signing-key/1"
 ROTATION_FORMAT = "trackforge-key-rotation/1"
+# Format 2 adds an ML-DSA-87 signature beside Ed25519 (spec/keys.md, statement.md).
+SIGNED_FORMAT_2 = "trackforge-signed-rating-statement/2"
+KEY_FORMAT_2 = "trackforge-signing-key/2"
+ROTATION_FORMAT_2 = "trackforge-key-rotation/2"
+COMPOSITE = "ed25519+ml-dsa-87"
+ML_DSA_KEY_LENGTH, ML_DSA_SIGNATURE_LENGTH = 2592, 4627
+STATEMENT_CONTEXT = b"TrackForge rating statement"
+ROTATION_CONTEXT = b"TrackForge rating key rotation"
 ATTESTATION_FORMAT = "trackforge-status-attestation/1"
 STATUS_KEY_FORMAT = "trackforge-status-key/1"
 RETIREMENT_FORMAT = "trackforge-status-key-retirement/1"
+# Format 2 of the status records adds an ML-DSA-87 half (spec/status.md, "Format 2").
+ATTESTATION_FORMAT_2 = "trackforge-status-attestation/2"
+STATUS_KEY_FORMAT_2 = "trackforge-status-key/2"
+RETIREMENT_FORMAT_2 = "trackforge-status-key-retirement/2"
+STATUS_KEY_CONTEXT = b"TrackForge status key endorsement"
+RETIREMENT_CONTEXT = b"TrackForge status key retirement"
+ATTESTATION_CONTEXT = b"TrackForge status attestation"
 ATTESTATION_STATUSES = ("current", "replaced", "past_review_date", "withdrawn")
 
 LETTERS = ("AAA", "AA", "A", "BBB", "BB", "B", "CCC", "CC", "C", "D")
@@ -273,13 +289,25 @@ def validate_statement(st: Any) -> dict[str, Any]:
     return st
 
 
-def validate_signed(doc: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
-    _exact_keys(doc, {"format", "statement", "signature"}, "signed statement")
-    if doc["format"] != SIGNED_FORMAT:
-        raise FormatError(f"signed statement: format must be {SIGNED_FORMAT!r}")
+def validate_signed(doc: dict[str, Any]) -> tuple[dict[str, Any], bytes, bytes | None]:
+    """The statement, its Ed25519 signature and, in a format-2 file, its ML-DSA-87
+    signature (which a format-1 file must not have and a format-2 file must)."""
+    pq = doc.get("format") == SIGNED_FORMAT_2
+    _exact_keys(
+        doc,
+        {"format", "statement", "signature"} | ({"pq_signature"} if pq else set()),
+        "signed statement",
+    )
+    if doc["format"] != SIGNED_FORMAT and not pq:
+        raise FormatError(
+            f"signed statement: format must be {SIGNED_FORMAT!r} or {SIGNED_FORMAT_2!r}"
+        )
     statement = validate_statement(doc["statement"])
     signature = _b64(doc["signature"], "signature", 64)
-    return statement, signature
+    pq_signature = (
+        _b64(doc["pq_signature"], "pq_signature", ML_DSA_SIGNATURE_LENGTH) if pq else None
+    )
+    return statement, signature, pq_signature
 
 
 def _b64(value: Any, name: str, length: int) -> bytes:
@@ -325,23 +353,31 @@ class SigningKey:
     valid_from: dt.date
     valid_until: dt.date | None = None  # set by a scheduled rotation
     revoked_from: dt.date | None = None  # set by a compromise rotation
+    pq_public_key: bytes | None = None  # the ML-DSA-87 half of a format-2 (composite) key
 
 
 KEY_FIELDS = {"format", "algorithm", "public_key", "fingerprint", "holder", "valid_from"}
 
 
 def _key_record(
-    data: bytes, filename: str, key_format: str, extra: set[str] = frozenset()
+    data: bytes,
+    filename: str,
+    key_format: str,
+    extra: set[str] = frozenset(),
+    composite: bool = False,
 ) -> tuple[dict[str, Any], Ed25519PublicKey, dt.date]:
     """The checks a signing key and a status key share: fields, format, the
-    fingerprint against the key and the file name, a named holder."""
+    fingerprint against the key and the file name, a named holder. A composite
+    (format 2) key also holds an ML-DSA-87 key, and its fingerprint covers both."""
     doc = load_canonical(data, filename)
-    _exact_keys(doc, KEY_FIELDS | extra, filename)
+    _exact_keys(doc, KEY_FIELDS | extra | ({"pq_public_key"} if composite else set()), filename)
     _ascii_strings(doc, filename)
-    if doc["format"] != key_format or doc["algorithm"] != "ed25519":
-        raise FormatError(f"{filename}: not a {key_format} ed25519 key")
+    algorithm = COMPOSITE if composite else "ed25519"
+    if doc["format"] != key_format or doc["algorithm"] != algorithm:
+        raise FormatError(f"{filename}: not a {key_format} {algorithm} key")
     raw = _b64(doc["public_key"], "public_key", 32)
-    if key_fingerprint(raw) != doc["fingerprint"]:
+    pq = _b64(doc["pq_public_key"], "pq_public_key", ML_DSA_KEY_LENGTH) if composite else b""
+    if key_fingerprint(raw + pq) != doc["fingerprint"]:
         raise FormatError(f"{filename}: fingerprint does not match the public key")
     if filename != f"{doc['fingerprint']}.json":
         raise FormatError(f"{filename}: key files are named <fingerprint>.json")
@@ -351,14 +387,34 @@ def _key_record(
 
 
 def load_key(data: bytes, filename: str) -> SigningKey:
-    doc, public_key, valid_from = _key_record(data, filename, KEY_FORMAT)
-    return SigningKey(doc["fingerprint"], public_key, doc["holder"], valid_from)
+    composite = load_canonical(data, filename).get("format") == KEY_FORMAT_2
+    key_format = KEY_FORMAT_2 if composite else KEY_FORMAT
+    doc, public_key, valid_from = _key_record(data, filename, key_format, composite=composite)
+    pq = base64.b64decode(doc["pq_public_key"]) if composite else None
+    return SigningKey(doc["fingerprint"], public_key, doc["holder"], valid_from, pq_public_key=pq)
 
 
-def _verify(key: SigningKey, signature: bytes, message: bytes) -> bool:
+def _verify(key: SigningKey | StatusKey, signature: bytes, message: bytes) -> bool:
+    """The Ed25519 signature of ``key`` (of a composite key, its Ed25519 half)."""
     try:
         key.public_key.verify(signature, message)
     except InvalidSignature:
+        return False
+    return True
+
+
+def _verify_pq(
+    key: SigningKey | StatusKey, signature: bytes | None, message: bytes, context: bytes
+) -> bool:
+    """The ML-DSA-87 signature of a composite key. A key with no ML-DSA-87 half
+    needs no such signature, and has none; a composite key cannot do without."""
+    if key.pq_public_key is None or signature is None:
+        return key.pq_public_key is None and signature is None
+    try:
+        mldsa.MLDSA87PublicKey.from_public_bytes(key.pq_public_key).verify(
+            signature, message, context
+        )
+    except (InvalidSignature, ValueError):
         return False
     return True
 
@@ -395,17 +451,69 @@ def load_keyring(keys_dir: Path) -> dict[str, SigningKey]:
 
 def _rotation(path: Path, expected_seq: int) -> tuple[dict[str, Any], Path]:
     doc = load_canonical(path.read_bytes(), path.name)
+    members = {"format", "seq", "date", "old_key", "new_key", "reason", "signatures"}
     _exact_keys(
-        doc, {"format", "seq", "date", "old_key", "new_key", "reason", "signatures"}, path.name
+        doc,
+        members | ({"pq_signatures"} if doc.get("format") == ROTATION_FORMAT_2 else set()),
+        path.name,
     )
-    if doc["format"] != ROTATION_FORMAT or doc["reason"] not in ROTATION_REASONS:
-        raise FormatError(f"{path.name}: not a valid {ROTATION_FORMAT} record")
+    if (
+        doc["format"] not in (ROTATION_FORMAT, ROTATION_FORMAT_2)
+        or doc["reason"] not in ROTATION_REASONS
+    ):
+        raise FormatError(
+            f"{path.name}: not a valid {ROTATION_FORMAT} or {ROTATION_FORMAT_2} record"
+        )
     if _positive_int(doc["seq"], "seq") != expected_seq or path.name != f"{expected_seq:06d}.json":
         raise FormatError(f"{path.name}: rotations are numbered 000001.json upwards")
     _date(doc["date"], "date")
     _hex64(doc["old_key"], "old_key")
     _hex64(doc["new_key"], "new_key", nullable=True)
     return doc, path
+
+
+def _check_rotation_signatures(
+    name: str,
+    doc: dict[str, Any],
+    old: SigningKey,
+    new: SigningKey | None,
+    published: dict[str, SigningKey],
+) -> None:
+    """Who signed a rotation, and that every signature verifies. A composite key
+    signs with both halves: Ed25519 in ``signatures``, ML-DSA-87 in
+    ``pq_signatures`` (format 2). Format 2 needs a composite signer; format 1
+    cannot have one."""
+    signatures = doc["signatures"]
+    if not isinstance(signatures, dict):
+        raise FormatError(f"{name}: signatures must be an object")
+    body = canonical_bytes(
+        {k: v for k, v in doc.items() if k not in ("signatures", "pq_signatures")}
+    )
+    # The new key always signs; the old key signs a scheduled rotation (and a
+    # revocation with no successor). A compromised old key's signature is optional.
+    allowed = {old.fingerprint} | ({new.fingerprint} if new else set())
+    required = {new.fingerprint} if new else set()
+    if doc["reason"] == "scheduled" or new is None:
+        required.add(old.fingerprint)
+    if not required <= signatures.keys() <= allowed:
+        raise FormatError(f"{name}: needs signatures from {sorted(required)}")
+    for fingerprint, sig in signatures.items():
+        if not _verify(published[fingerprint], _b64(sig, "signature", 64), body):
+            raise FormatError(f"{name}: bad signature by {fingerprint[:16]}")
+    pq_signatures = doc.get("pq_signatures", {})
+    composite = {fp for fp in signatures if published[fp].pq_public_key is not None}
+    if (
+        not isinstance(pq_signatures, dict)
+        or pq_signatures.keys() != composite
+        or (doc["format"] == ROTATION_FORMAT_2 and not composite)
+    ):
+        raise FormatError(
+            f"{name}: pq_signatures must be the composite signers', and only format 2 has them"
+        )
+    for fingerprint, sig in pq_signatures.items():
+        pq_sig = _b64(sig, "pq signature", ML_DSA_SIGNATURE_LENGTH)
+        if not _verify_pq(published[fingerprint], pq_sig, body, ROTATION_CONTEXT):
+            raise FormatError(f"{name}: bad ML-DSA-87 signature by {fingerprint[:16]}")
 
 
 def _apply_rotation(
@@ -434,21 +542,7 @@ def _apply_rotation(
         raise FormatError(f"{name}: the old key is already revoked")
     if when < old.valid_from:
         raise FormatError(f"{name}: dated before the old key entered service")
-    signatures = doc["signatures"]
-    if not isinstance(signatures, dict):
-        raise FormatError(f"{name}: signatures must be an object")
-    body = canonical_bytes({k: v for k, v in doc.items() if k != "signatures"})
-    # The new key always signs; the old key signs a scheduled rotation (and a
-    # revocation with no successor). A compromised old key's signature is optional.
-    allowed = {old.fingerprint} | ({new.fingerprint} if new else set())
-    required = {new.fingerprint} if new else set()
-    if doc["reason"] == "scheduled" or new is None:
-        required.add(old.fingerprint)
-    if not required <= signatures.keys() <= allowed:
-        raise FormatError(f"{name}: needs signatures from {sorted(required)}")
-    for fingerprint, sig in signatures.items():
-        if not _verify(published[fingerprint], _b64(sig, "signature", 64), body):
-            raise FormatError(f"{name}: bad signature by {fingerprint[:16]}")
+    _check_rotation_signatures(name, doc, old, new, published)
     if doc["reason"] == "scheduled":
         old.valid_until = when
     else:
@@ -876,7 +970,11 @@ def check_timestamp(
 
 
 def _check_statement_signature(
-    report: Report, statement: dict[str, Any], signature: bytes, keys_dir: Path
+    report: Report,
+    statement: dict[str, Any],
+    signature: bytes,
+    pq_signature: bytes | None,
+    keys_dir: Path,
 ) -> tuple[bool, dt.date | None]:
     """The signature and the key's service dates: (verified, the date the key
     was revoked for compromise, which the timestamp must come before). Not
@@ -890,10 +988,15 @@ def _check_statement_signature(
     if key is None:
         report.line("FAIL", "signature: signing key is not among the published keys")
         return False, None
-    if not _verify(key, signature, canonical_bytes(statement)):
+    message = canonical_bytes(statement)
+    if not (
+        _verify(key, signature, message)
+        and _verify_pq(key, pq_signature, message, STATEMENT_CONTEXT)
+    ):
         report.line("FAIL", f"signature: does not verify against key {key.fingerprint}")
         return False, None
-    report.line("PASS", f"signature: valid, key {key.fingerprint} ({key.holder})")
+    both = " (Ed25519 and ML-DSA-87)" if pq_signature else ""
+    report.line("PASS", f"signature: valid{both}, key {key.fingerprint} ({key.holder})")
     issued = dt.date.fromisoformat(statement["issue_date"])
     if issued < key.valid_from or (key.valid_until and issued >= key.valid_until):
         report.line("FAIL", "signature: key was not in service on the issue date")
@@ -935,7 +1038,7 @@ def cmd_statement(args: argparse.Namespace) -> int:
     signed_bytes = signed_path.read_bytes()
     try:
         doc = load_canonical(signed_bytes, signed_path.name)
-        statement, signature = validate_signed(doc)
+        statement, signature, pq_signature = validate_signed(doc)
     except FormatError as exc:
         report.line("FAIL", str(exc))
         return report.exit_code()
@@ -943,7 +1046,9 @@ def cmd_statement(args: argparse.Namespace) -> int:
     print(f"statement    {digest}")
 
     # 1. Signature against a published key valid on the issue date.
-    verified, revoked = _check_statement_signature(report, statement, signature, Path(args.keys))
+    verified, revoked = _check_statement_signature(
+        report, statement, signature, pq_signature, Path(args.keys)
+    )
     if not verified:
         return report.exit_code()
     # Printed only once the signature is checked, and as the statement's own claim.
@@ -1074,19 +1179,37 @@ class StatusKey:
     fingerprint: str
     public_key: Ed25519PublicKey
     valid_from: dt.date
+    pq_public_key: bytes | None = None  # the ML-DSA-87 half of a format-2 status key
 
 
 def validate_attestation(doc: Any) -> tuple[dict[str, Any], bytes]:
     if not isinstance(doc, dict):
         raise FormatError("attestation: not a JSON object")
     _exact_keys(doc, {"attestation", "signature"}, "attestation envelope")
-    body = doc["attestation"]
+    body = _attestation_body(doc["attestation"], ATTESTATION_FORMAT)
+    return body, _b64(doc["signature"], "signature", 64)
+
+
+def validate_attestation_2(doc: Any) -> tuple[dict[str, Any], bytes, bytes]:
+    """A format-2 answer: the body, its Ed25519 signature and its ML-DSA-87 signature."""
+    if not isinstance(doc, dict):
+        raise FormatError("attestation: not a JSON object")
+    _exact_keys(doc, {"attestation", "signature", "pq_signature"}, "attestation envelope")
+    body = _attestation_body(doc["attestation"], ATTESTATION_FORMAT_2)
+    return (
+        body,
+        _b64(doc["signature"], "signature", 64),
+        _b64(doc["pq_signature"], "pq_signature", ML_DSA_SIGNATURE_LENGTH),
+    )
+
+
+def _attestation_body(body: Any, format_name: str) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise FormatError("attestation: not a JSON object")
     _exact_keys(body, ATTESTATION_KEYS, "attestation")
     _ascii_strings(body, "attestation")
-    if body["format"] != ATTESTATION_FORMAT:
-        raise FormatError(f"attestation: format must be {ATTESTATION_FORMAT!r}")
+    if body["format"] != format_name:
+        raise FormatError(f"attestation: format must be {format_name!r}")
     _hex64(body["statement_sha256"], "statement_sha256")
     _hex64(body["status_key"], "status_key")
     if body["status"] not in ATTESTATION_STATUSES:
@@ -1105,7 +1228,7 @@ def validate_attestation(doc: Any) -> tuple[dict[str, Any], bytes]:
     _checked_at(body["checked_at"])
     if not isinstance(body["nonce"], str) or not NONCE.fullmatch(body["nonce"]):
         raise FormatError("nonce must be 16 to 128 characters of A-Z a-z 0-9 _ -")
-    return body, _b64(doc["signature"], "signature", 64)
+    return body
 
 
 def _checked_at(text: str) -> dt.datetime:
@@ -1121,10 +1244,42 @@ def _endorsing_key(keyring: dict[str, SigningKey], record: dict[str, Any], what:
     key = keyring.get(record["endorsed_by"])
     if key is None:
         raise FormatError(f"{what}: endorsed by a key that is not published in keys/")
+    if key.pq_public_key is not None:
+        raise FormatError(f"{what}: endorsed by a composite key (not supported until status/2)")
     body = canonical_bytes({k: v for k, v in record.items() if k != "endorsement"})
     if not _verify(key, _b64(record["endorsement"], "endorsement", 64), body):
         raise FormatError(f"{what}: the endorsement does not verify")
     return key
+
+
+def _endorsing_key_2(
+    keyring: dict[str, SigningKey], record: dict[str, Any], what: str, context: bytes
+) -> SigningKey:
+    """The published composite rating key that endorsed a format-2 ``record``: both
+    its Ed25519 ``endorsement`` and its ML-DSA-87 ``pq_endorsement`` (under
+    ``context``) must verify. An Ed25519-only rating key cannot endorse one."""
+    _hex64(record["endorsed_by"], "endorsed_by")
+    key = keyring.get(record["endorsed_by"])
+    if key is None:
+        raise FormatError(f"{what}: endorsed by a key that is not published in keys/")
+    if key.pq_public_key is None:
+        raise FormatError(f"{what}: a format 2 record must be endorsed by a composite key")
+    body = canonical_bytes(
+        {k: v for k, v in record.items() if k not in ("endorsement", "pq_endorsement")}
+    )
+    if not _verify(key, _b64(record["endorsement"], "endorsement", 64), body):
+        raise FormatError(f"{what}: the endorsement does not verify")
+    pq_endorsement = _b64(record["pq_endorsement"], "pq_endorsement", ML_DSA_SIGNATURE_LENGTH)
+    if not _verify_pq(key, pq_endorsement, body, context):
+        raise FormatError(f"{what}: the pq_endorsement does not verify")
+    return key
+
+
+def _in_service(valid_from: dt.date, endorser: SigningKey, filename: str) -> None:
+    if valid_from < endorser.valid_from or (
+        endorser.valid_until and valid_from >= endorser.valid_until
+    ):
+        raise FormatError(f"{filename}: endorsed by a key that was not in service on valid_from")
 
 
 def load_status_key(
@@ -1134,122 +1289,210 @@ def load_status_key(
         data, filename, STATUS_KEY_FORMAT, {"endorsed_by", "endorsement"}
     )
     endorser = _endorsing_key(keyring, doc, filename)
-    if valid_from < endorser.valid_from or (
-        endorser.valid_until and valid_from >= endorser.valid_until
-    ):
-        raise FormatError(f"{filename}: endorsed by a key that was not in service on valid_from")
+    _in_service(valid_from, endorser, filename)
     return StatusKey(doc["fingerprint"], public_key, valid_from), endorser
 
 
+def load_status_key_2(
+    data: bytes, filename: str, keyring: dict[str, SigningKey]
+) -> tuple[StatusKey, SigningKey]:
+    """A format-2 (composite) status key and the composite rating key that endorsed it."""
+    doc, public_key, valid_from = _key_record(
+        data,
+        filename,
+        STATUS_KEY_FORMAT_2,
+        {"endorsed_by", "endorsement", "pq_endorsement"},
+        composite=True,
+    )
+    endorser = _endorsing_key_2(keyring, doc, filename, STATUS_KEY_CONTEXT)
+    _in_service(valid_from, endorser, filename)
+    pq = base64.b64decode(doc["pq_public_key"])
+    return StatusKey(doc["fingerprint"], public_key, valid_from, pq), endorser
+
+
 def retirement_date(
-    status_keys_dir: Path, fingerprint: str, keyring: dict[str, SigningKey]
+    status_keys_dir: Path,
+    fingerprint: str,
+    keyring: dict[str, SigningKey],
+    composite: bool = False,
 ) -> dt.date | None:
-    """The day the status key was retired, or None when no retirement is published."""
+    """The day the status key was retired, or None when no retirement is published.
+    A format-2 (composite) status key is retired by a format-2 record only."""
     path = status_keys_dir / "retired" / f"{fingerprint}.json"
     if not path.exists():
         return None
     doc = load_canonical(path.read_bytes(), path.name)
-    _exact_keys(
-        doc, {"format", "fingerprint", "date", "reason", "endorsed_by", "endorsement"}, path.name
-    )
-    if doc["format"] != RETIREMENT_FORMAT or doc["fingerprint"] != fingerprint:
+    members = {"format", "fingerprint", "date", "reason", "endorsed_by", "endorsement"}
+    _exact_keys(doc, members | ({"pq_endorsement"} if composite else set()), path.name)
+    expected = RETIREMENT_FORMAT_2 if composite else RETIREMENT_FORMAT
+    if doc["format"] != expected or doc["fingerprint"] != fingerprint:
         raise FormatError(f"{path.name}: not a retirement record for this key")
     if doc["reason"] not in ROTATION_REASONS:
         raise FormatError(f"{path.name}: reason must be scheduled or compromise")
     when = _date(doc["date"], "date")
-    _endorsing_key(keyring, doc, path.name)
+    if composite:
+        _endorsing_key_2(keyring, doc, path.name, RETIREMENT_CONTEXT)
+    else:
+        _endorsing_key(keyring, doc, path.name)
     return when
 
 
 def _check_status_signature(
-    report: Report, body: dict[str, Any], signature: bytes, args: argparse.Namespace
+    report: Report,
+    body: dict[str, Any],
+    signature: bytes,
+    args: argparse.Namespace,
+    pq_signature: bytes | None = None,
+    label: str = "",
 ) -> None:
-    """Steps 1 to 3: the key, its endorsement and retirement, the signature."""
+    """Steps 1 to 3: the key, its endorsement and retirement, the signature. With
+    a ``pq_signature`` the answer is format 2: the composite key, and both signatures."""
+    composite = pq_signature is not None
     try:
         keyring = load_keyring(Path(args.keys))
     except FormatError as exc:
-        report.line("FAIL", f"keys: {exc}")
+        report.line("FAIL", f"{label}keys: {exc}")
         return
     status_dir = (
         Path(args.status_keys) if args.status_keys else Path(args.keys).parent / "status-keys"
     )
     key_path = status_dir / f"{body['status_key']}.json"
     if not key_path.exists():
-        report.line("FAIL", f"status key {body['status_key']} is not published in {status_dir}")
+        report.line(
+            "FAIL", f"{label}status key {body['status_key']} is not published in {status_dir}"
+        )
         return
     try:
-        key, endorser = load_status_key(key_path.read_bytes(), key_path.name, keyring)
-        retired = retirement_date(status_dir, key.fingerprint, keyring)
+        load = load_status_key_2 if composite else load_status_key
+        key, endorser = load(key_path.read_bytes(), key_path.name, keyring)
+        retired = retirement_date(status_dir, key.fingerprint, keyring, composite)
     except FormatError as exc:
-        report.line("FAIL", f"status key: {exc}")
+        report.line("FAIL", f"{label}status key: {exc}")
         return
     checked = _checked_at(body["checked_at"])
     report.line(
-        "PASS", f"status key {key.fingerprint} endorsed by rating key {endorser.fingerprint}"
+        "PASS",
+        f"{label}status key {key.fingerprint} endorsed by rating key {endorser.fingerprint}",
     )
     if endorser.revoked_from and checked.date() >= endorser.revoked_from:
         report.line(
-            "FAIL", f"status key: endorsing rating key revoked from {endorser.revoked_from}"
+            "FAIL",
+            f"{label}status key: endorsing rating key revoked from {endorser.revoked_from}",
         )
     if checked.date() < key.valid_from:
-        report.line("FAIL", "status key: not yet valid when the answer was given")
+        report.line("FAIL", f"{label}status key: not yet valid when the answer was given")
     if retired is not None and checked.date() >= retired:
-        report.line("FAIL", f"status key: retired from {retired}")
-    if _verify(key, signature, canonical_bytes(body)):
-        report.line("PASS", "signature: valid")
+        report.line("FAIL", f"{label}status key: retired from {retired}")
+    _check_answer_signatures(report, key, body, signature, pq_signature, label)
+
+
+def _check_answer_signatures(
+    report: Report,
+    key: StatusKey,
+    body: dict[str, Any],
+    signature: bytes,
+    pq_signature: bytes | None,
+    label: str,
+) -> None:
+    """The Ed25519 signature and, in a format-2 answer, the ML-DSA-87 signature."""
+    message = canonical_bytes(body)
+    if _verify(key, signature, message):
+        report.line("PASS", f"{label}signature: valid")
     else:
-        report.line("FAIL", "signature: does not verify against the status key")
+        report.line("FAIL", f"{label}signature: does not verify against the status key")
+    if pq_signature is not None:
+        if _verify_pq(key, pq_signature, message, ATTESTATION_CONTEXT):
+            report.line("PASS", f"{label}pq_signature: valid")
+        else:
+            report.line("FAIL", f"{label}pq_signature: does not verify against the status key")
 
 
-def _check_status_claims(report: Report, body: dict[str, Any], args: argparse.Namespace) -> None:
+def _check_status_claims(
+    report: Report, body: dict[str, Any], args: argparse.Namespace, label: str = ""
+) -> None:
     """Steps 4 to 6: nonce, age, and the statement the answer is about."""
     if args.nonce is None:
-        report.line("NOT CHECKED", "nonce: none given (--nonce); anyone could have replayed this")
+        report.line(
+            "NOT CHECKED", f"{label}nonce: none given (--nonce); anyone could have replayed this"
+        )
     elif body["nonce"] != args.nonce:
-        report.line("FAIL", "nonce: is not the one you sent")
+        report.line("FAIL", f"{label}nonce: is not the one you sent")
     else:
-        report.line("PASS", "nonce: matches")
+        report.line("PASS", f"{label}nonce: matches")
     checked = _checked_at(body["checked_at"])
     now = _checked_at(args.now) if args.now else dt.datetime.now(dt.UTC)
     age = int((now - checked).total_seconds())
     if age < -60:
-        report.line("FAIL", "age: checked_at is in the future")
+        report.line("FAIL", f"{label}age: checked_at is in the future")
     elif args.max_age is not None and age > args.max_age:
-        report.line("FAIL", f"age: {age} seconds, more than the {args.max_age} allowed")
+        report.line("FAIL", f"{label}age: {age} seconds, more than the {args.max_age} allowed")
     else:
-        report.line("PASS" if args.max_age is not None else "NOTE", f"age: {age} seconds")
+        report.line("PASS" if args.max_age is not None else "NOTE", f"{label}age: {age} seconds")
     if not args.statement:
         report.line(
             "NOT CHECKED",
-            "statement: none given (--statement); this answer could be about any rating",
+            f"{label}statement: none given (--statement); this answer could be about any rating",
         )
     else:
         try:
             signed = load_canonical(Path(args.statement).read_bytes(), Path(args.statement).name)
-            statement, _ = validate_signed(signed)
+            statement = validate_signed(signed)[0]
         except FormatError as exc:
-            report.line("FAIL", f"statement: {exc}")
+            report.line("FAIL", f"{label}statement: {exc}")
             return
         if statement_sha256(statement) != body["statement_sha256"]:
-            report.line("FAIL", "statement: the answer is about a different statement")
+            report.line("FAIL", f"{label}statement: the answer is about a different statement")
         else:
-            report.line("PASS", "statement: the answer is about this statement")
+            report.line("PASS", f"{label}statement: the answer is about this statement")
+
+
+PQ_LABEL = "[post-quantum] "
+# What a format-2 answer does not share with the format-1 answer beside it.
+_PQ_OWN = ("format", "status_key")
+
+
+def _load_answer(path: Path) -> tuple[dict[str, Any], bytes, bytes | None]:
+    """A saved answer: format 1 (``attestation``) or format 2 (``attestation_pq``).
+    Saved from a web response, so any JSON layout is accepted; the signatures
+    are over the canonical bytes of the parsed answer."""
+    doc = parse_json(path.read_bytes(), path.name)
+    if "pq_signature" in doc:
+        return validate_attestation_2(doc)
+    body, signature = validate_attestation(doc)
+    return body, signature, None
+
+
+def _same_answer(one: dict[str, Any], two: dict[str, Any]) -> bool:
+    return {k: v for k, v in one.items() if k not in _PQ_OWN} == {
+        k: v for k, v in two.items() if k not in _PQ_OWN
+    }
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     report = Report()
-    path = Path(args.attestation)
+    names = [args.attestation] + ([args.attestation_pq] if args.attestation_pq else [])
     try:
-        # Saved from a web response, so any JSON layout is accepted; the signature
-        # is over the canonical bytes of the parsed answer.
-        body, signature = validate_attestation(parse_json(path.read_bytes(), path.name))
+        answers = [_load_answer(Path(name)) for name in names]
     except FormatError as exc:
         report.line("FAIL", str(exc))
         return report.exit_code()
+    if args.attestation_pq and (answers[0][2] is not None or answers[1][2] is None):
+        report.line(
+            "FAIL",
+            "--attestation-pq must be the format 2 answer (attestation_pq), "
+            "and the first file the format 1 answer",
+        )
+        return report.exit_code()
+    body = answers[0][0]
     print(f"statement    {body['statement_sha256']}")
-    print(f"answer       {body['status']} at {body['checked_at']}")
-    _check_status_signature(report, body, signature, args)
-    _check_status_claims(report, body, args)
+    for answer_body, signature, pq_signature in answers:
+        label = "" if pq_signature is None else PQ_LABEL
+        name = "answer" if pq_signature is None else "pq answer"
+        print(f"{name:<12} {answer_body['status']} at {answer_body['checked_at']}")
+        _check_status_signature(report, answer_body, signature, args, pq_signature, label)
+        _check_status_claims(report, answer_body, args, label)
+    if len(answers) == 2 and not _same_answer(answers[0][0], answers[1][0]):
+        report.line("FAIL", f"{PQ_LABEL}the two answers do not say the same thing")
     if not report.failed and body["status"] in ("replaced", "withdrawn"):
         report.line("STATUS", body["status"])
         report.not_current = True
@@ -1294,6 +1537,10 @@ def main(argv: list[str] | None = None) -> int:
     rb.set_defaults(func=cmd_rule_book)
     sa = sub.add_parser("status", help="check a saved signed answer from the live check")
     sa.add_argument("attestation", help="the attestation file (the response's attestation member)")
+    sa.add_argument(
+        "--attestation-pq",
+        help="the format 2 answer (the response's attestation_pq member), checked as well",
+    )
     sa.add_argument("--keys", required=True, help="the published keys/ directory")
     sa.add_argument(
         "--status-keys", help="the published status-keys/ directory (default: beside keys/)"

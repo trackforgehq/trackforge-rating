@@ -1,3 +1,5 @@
 # The checker's only dependency besides the Python 3.11+ standard library.
-# Same pin as TrackForge's backend (backend/requirements.txt).
+# Same pin as TrackForge's backend (backend/requirements.txt). Format 2 (ML-DSA-87)
+# needs a cryptography release with ML-DSA (cryptography.hazmat.primitives.asymmetric.mldsa);
+# this pin has it.
 cryptography==50.0.2
